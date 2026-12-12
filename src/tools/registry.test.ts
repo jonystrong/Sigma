@@ -90,4 +90,41 @@ describe('toolRegistry', () => {
     expect(registry.definitions(new Set(['boom'])).map(d => d.name)).toEqual(['boom'])
     expect(registry.definitions(new Set())).toHaveLength(0)
   })
+
+  it('hides deferred tools until searchAndLoad matches them', () => {
+    const registry = registryWith(echoTool)
+    registry.register(boomTool, { deferred: true })
+
+    expect(registry.isDeferred('boom')).toBe(true)
+    expect(registry.definitions().map(d => d.name)).toEqual(['echo'])
+    expect(registry.names()).toContain('boom')
+    expect(registry.requiredFor('boom')).toBe('readonly')
+
+    const miss = registry.searchAndLoad('完全不相关')
+    expect(miss.loaded).toHaveLength(0)
+    expect(registry.definitions().map(d => d.name)).toEqual(['echo'])
+
+    const hit = registry.searchAndLoad('crash boom')
+    expect(hit.loaded.map(d => d.name)).toEqual(['boom'])
+    expect(registry.isDeferred('boom')).toBe(false)
+    expect(registry.definitions().map(d => d.name)).toEqual(['echo', 'boom'])
+  })
+
+  it('falls back to a loose schema when toJSONSchema is not possible', () => {
+    const registry = new ToolRegistry()
+    registry.register(defineTool({
+      name: 'passthrough',
+      description: 'custom schema tool',
+      schema: z.custom<Record<string, unknown>>(value => typeof value === 'object' && value !== null),
+      requiredPermission: 'readonly',
+      async execute() {
+        return { output: 'ok' }
+      },
+    }))
+
+    const def = registry.definitions()[0]
+    const schema = def?.inputSchema as { type?: string, additionalProperties?: boolean }
+    expect(schema?.type).toBe('object')
+    expect(schema?.additionalProperties).toBe(true)
+  })
 })

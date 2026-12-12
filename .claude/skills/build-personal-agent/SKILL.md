@@ -282,6 +282,13 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-12 | M2-M6 全部完成:会话持久化/`/cost`/`/resume`、命令规格表单一来源、compaction(双阈值+双 Summarizer+安全切点)、系统提示词组装(AGENTS/CLAUDE 祖先链+git 快照)、edit/glob/grep、web_fetch/web_search/todo/node_repl、子代理(禁递归+32 轮)、hooks(函数+shell 退出码协议)、MCP stdio(延迟载入、失败显式跳过)、tool_search 延迟加载、按行渲染缓冲;115 测试全绿+真实 API 验收通过 | 项目主体完工,后续按需增量打磨
+- 2026-12-12 | 压缩产物(system 续接消息)由 Anthropic 适配器合并进 system 参数下发 | Messages API 不允许 messages[0] 为 system;合并后保留侧仍是合法前缀(切点只落纯文本 user 消息)
+- 2026-12-12 | MCP 工具 requiredPermission 一律 dangerFullAccess、入参 z.custom 透传(toJSONSchema 由注册表兜底宽松 object)| MCP 能力未知,保守默认;依赖 @modelcontextprotocol/sdk(skill §2 预批)
+- 2026-12-12 | REPL readline question API 只接提示符 pending 之后的输入行;回合中键入的行被丢弃属预期行为 | 管道测试需在提示符出现后延迟输入
+- 2026-12-12 | M1 完成:Anthropic SDK 适配 + read_file/write_file/bash + REPL(最小 y/N prompter),真实验收「读文件→总结」通过,52 测试全绿 | 下一步 M2(会话持久化/`/cost`/`/resume`)
+- 2026-12-12 | 模型接入环境 = 智谱 open.bigmodel.cn 的 Anthropic 兼容网关,可用模型 `glm-5.3-flash`(`[1m]` 别名后缀不被 API 接受);网关对 thinking/output_config/cache_control 参数均容忍;推理以 `<thinking>` 文本标签混入正文 | 用户实际接入环境;DEFAULT_MODEL 保持 `claude-opus-5-5`,env/flag 可覆盖
+- 2026-12-12 | core 契约微调:ContentBlock 增加 `thinking` 块(含 signature),AgentEvent 增加 thinking_delta/signature_delta | 官方模型 adaptive thinking 必产 thinking 块,原样回传才能通过 preserved-thinking 校验;thinking 块顺序保持在 text 之前
 - 2026-12-12 | 权限默认模式 = `workspaceWrite`(推翻本文 dangerFullAccess 建议) | 用户选择;dangerFullAccess 级工具(bash/网络)走 y/N 确认,权限机制本身不变
 - 2026-12-12 | 模型接入:Anthropic SDK 为首个实现,但 `ModelClient` 接口保持 provider 中立(core 不泄漏 Anthropic 类型) | 用户选择"多 provider 预留";仍遵守 §7.10,不提前实现第二个 provider
 - 2026-12-12 | 工程规范采用 antfu 约定:@antfu/eslint-config(flat + antislop)、knip、测试与源码同目录、`pnpm ci` 门禁 | 用户环境以 antfu skill 为工程标配;TypeScript 用 6.x(typescript-eslint 尚不支持 TS 7)

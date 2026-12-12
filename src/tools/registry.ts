@@ -13,17 +13,23 @@ export interface ToolDefinition {
   inputSchema: object
 }
 
+export interface RegisterOptions { deferred?: boolean }
+
 /**
  * 工具注册表。zod schema 是单一来源:definitions() 推导 JSON Schema 给 API,
  * execute() 用同一 schema 做运行时校验。
+ * 延迟加载:deferred 工具不进 definitions(),由 tool_search 检索后载入。
  */
 export class ToolRegistry {
   private specs = new Map<string, ToolSpec>()
+  private deferred = new Set<string>()
 
-  register<S extends z.ZodType>(spec: ToolSpec<S>): void {
+  register<S extends z.ZodType>(spec: ToolSpec<S>, options?: RegisterOptions): void {
     if (this.specs.has(spec.name))
       throw new Error(`tool "${spec.name}" is already registered`)
     this.specs.set(spec.name, spec as ToolSpec)
+    if (options?.deferred)
+      this.deferred.add(spec.name)
   }
 
   get(name: string): ToolSpec | undefined {
@@ -36,6 +42,10 @@ export class ToolRegistry {
     ]
   }
 
+  isDeferred(name: string): boolean {
+    return this.deferred.has(name)
+  }
+
   /** 未注册工具一律按最高档处理(保守默认) */
   requiredFor(name: string): PermissionMode {
     return this.specs.get(name)?.requiredPermission ?? 'dangerFullAccess'
@@ -44,15 +54,45 @@ export class ToolRegistry {
   definitions(allowed?: Set<string>): ToolDefinition[] {
     const defs: ToolDefinition[] = []
     for (const spec of this.specs.values()) {
+      if (this.deferred.has(spec.name))
+        continue
       if (allowed && !allowed.has(spec.name))
         continue
       defs.push({
         name: spec.name,
         description: spec.description,
-        inputSchema: z.toJSONSchema(spec.schema),
+        inputSchema: toWebJsonSchema(spec),
       })
     }
     return defs
+  }
+
+  /**
+   * 关键词检索延迟工具并载入:按 token 命中 name/description(大小写不敏感)。
+   * 返回新载入工具的定义(JSON Schema 形式),供模型直接使用。
+   */
+  searchAndLoad(query: string): { loaded: ToolDefinition[], candidates: string[] } {
+    const tokens = query.toLowerCase().split(/\s+/).filter(Boolean)
+    const loaded: ToolDefinition[] = []
+    const candidates: string[] = []
+
+    for (const spec of this.specs.values()) {
+      if (!this.deferred.has(spec.name))
+        continue
+      const haystack = `${spec.name} ${spec.description}`.toLowerCase()
+      if (tokens.some(token => haystack.includes(token))) {
+        this.deferred.delete(spec.name)
+        loaded.push({
+          name: spec.name,
+          description: spec.description,
+          inputSchema: toWebJsonSchema(spec),
+        })
+      }
+      else {
+        candidates.push(spec.name)
+      }
+    }
+    return { loaded, candidates }
   }
 
   /** JSON.parse + schema 校验 + 白名单检查;一切失败都返回结构化 isError 结果,不 throw */
@@ -83,6 +123,16 @@ export class ToolRegistry {
         ? err.message
         : String(err)}`)
     }
+  }
+}
+
+/** z.toJSONSchema 对 custom/any 类 schema 会抛错;兜底为宽松 object,不拖垮整个请求 */
+function toWebJsonSchema(spec: ToolSpec): object {
+  try {
+    return z.toJSONSchema(spec.schema)
+  }
+  catch {
+    return { type: 'object', properties: {}, additionalProperties: true }
   }
 }
 

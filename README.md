@@ -1,12 +1,14 @@
 # Sigma
 
+![Sigma](./src/assets/sigma.png)
+
 个人 agent CLI(终端 REPL 形态),服务四个场景:日常开发、日常工作、学习、研究。
 
 架构开发遵循 [build-personal-agent skill](.claude/skills/build-personal-agent/SKILL.md)(本仓库的架构宪法),核心理念:**内核纯净、边界适配、fail-honest**。
 
 ## 当前状态
 
-**M0 骨架已完成**:核心类型 + agent loop + MockModelClient + 工具注册表 + 权限纯函数,32 个单测与 mock 冒烟全部通过。尚未接入真实模型(M1 起步)。
+**M0-M6 全部里程碑已完成**:会话持久化与恢复、命令规格表、上下文压缩(启发式+模型双 Summarizer)、系统提示词组装(指令文件祖先链+git 快照)、12+ 工具(含 web_fetch/web_search/todo/node_repl/edit_file/glob/grep)、子代理(禁递归+32 轮上限)、hooks(函数+shell 退出码协议)、MCP stdio 接入、工具延迟加载(tool_search)、渲染安全边界。**115 个单测全绿 + 真实 API 验收通过**。
 
 ## 架构
 
@@ -15,19 +17,23 @@ src/
 ├── core/          # ★ agent loop:纯编排,零直接 IO
 │   ├── types.ts       # AgentEvent / AgentMessage / ContentBlock / TurnSummary
 │   ├── loop.ts        # runTurn(session, userInput, deps)
-│   └── usage.ts       # UsageTracker(usage 内嵌消息,支持跨会话恢复)
+│   └── usage.ts       # UsageTracker(usage 内嵌消息,fromSession 跨会话恢复)
 ├── model/         # ModelClient 接口 + 实现
-│   ├── types.ts       # provider 中立接口(core 不感知 Anthropic/网关差异)
+│   ├── types.ts       # provider 中立接口
+│   ├── anthropic.ts   # 官方 SDK 适配(流式给眼睛、终态给逻辑;system 续接消息合并)
 │   └── mock.ts        # 脚本化测试客户端,loop 测试不碰网络
-├── tools/         # 工具注册表 + 各工具实现(一文件一工具)
+├── tools/         # 工具注册表(延迟加载/tool_search)+ 一文件一工具
 ├── permissions/   # 三档偏序 + 纯函数 authorize + prompter 接口
-├── session/       # Session 模型(持久化/恢复在 M2 落地)
-├── compaction/    # 上下文压缩(M4)
-├── hooks/         # Pre/PostToolUse hook(M6 完整实现)
+├── commands/      # 斜杠命令规格表(单一来源:/help /cost /resume /model /permissions /clear /exit)
+├── session/       # Session 模型 + 严格校验存取(zod strictObject,坏文件报错)
+├── compaction/    # 上下文压缩:双阈值判定 + 启发式/模型双 Summarizer + 安全切点
+├── prompts/       # 系统提示词组装(静态 + 动态边界 + AGENTS.md/CLAUDE.md 祖先链 + git 快照)
+├── hooks/         # Pre/PostToolUse:TS 函数档 + shell 退出码协议档(0=放行/2=拒绝)
+├── subagent/      # 子代理工具(禁递归 + 32 轮上限 + 独立会话)
+├── mcp/           # MCP stdio 客户端(mcp__<server>__<tool>,失败显式跳过)
+├── cli/           # REPL、渲染(安全边界按行缓冲)、横幅、prompter
 └── index.ts       # 公共出口
 ```
-
-未来目录(随里程碑落位):`prompts/`(M4)、`commands/`(M3)、`subagent/` 与 `cli/`(M1/M6)。
 
 ### 核心铁律
 
@@ -44,27 +50,48 @@ src/
 
 ```bash
 pnpm install       # 安装依赖
+pnpm dev           # 启动 REPL(M1;凭证见下)
 pnpm test          # vitest 单测
 pnpm typecheck     # tsc --noEmit
 pnpm lint          # eslint(antfu 配置)
 pnpm knip          # 未用文件/导出/依赖检查
 pnpm smoke         # mock 驱动的完整 turn 冒烟
 pnpm ci            # 全部门禁(lint + typecheck + knip + test)
+pnpm exec tsx scripts/smoke-real.ts   # 真实 API 验收(读文件→总结)
+pnpm exec tsx scripts/probe-gateway.ts # 网关参数兼容性探针
 ```
 
-技术栈:TypeScript(ESM)+ zod v4 + vitest;模型接入经 provider 中立的 `ModelClient` 接口,首个实现为 Anthropic SDK(M1)。
+技术栈:TypeScript(ESM)+ zod v4 + vitest + @anthropic-ai/sdk;模型接入经 provider 中立的 `ModelClient` 接口,官方 API 与 Anthropic 兼容网关都可接。
+
+## 运行(REPL)
+
+```bash
+pnpm dev                                   # 或:pnpm dev -- --model <id> --base-url <url> --permission-mode <mode>
+```
+
+- 凭证:SDK 自动解析 `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ant auth login` profile,三选一即可。
+- 模型:`--model` 参数 > `ANTHROPIC_MODEL` 环境变量 > 默认 `claude-opus-5-5`。
+- 权限:默认 `workspaceWrite`;bash(危险级)每次 y/N 确认,拒绝时模型会收到错误结果并自行改道。
+- 交互:回车发送;回合中 Ctrl-C 中断当前回合(半截回复按契约丢弃);空闲时 Ctrl-C 或 `/exit` 退出。
+
+已知限制:
+
+- Anthropic 兼容网关(如智谱 bigmodel)对 `thinking` / `output_config` / `cache_control` 参数均容忍,但模型名需用网关侧 id(如 `glm-5.3-flash`,不支持 `[1m]` 别名后缀)。
+- 部分网关把模型推理以 `<thinking>` 文本标签混入正文,Sigma 原样显示(不做隐藏转换);官方 Claude API 走标准 thinking 块,渲染为灰色流式文本。
+- MCP:在 `~/.sigma/mcp.json` 配置 `{"mcpServers": {"<名>": {"command": "...", "args": [...]}}}`,启动失败会显式跳过不崩溃;MCP 工具按最高权限档处理。
+- hooks:shell 退出码协议(0=放行 / 2=拒绝 / 其他=警告)已在 `ShellHookRunner` 实现并测试,REPL 的 hook 配置入口暂未开放。
 
 ## 里程碑
 
 按 skill §6 串行推进,每步有验收标准:
 
 - [x] **M0 骨架**: 目录 + 全部核心类型 + MockModelClient + runTurn + echo 工具;mock 驱动测试覆盖纯文本轮/单工具轮/多轮工具链/缺 message_stop 报错/权限拒绝/hook 拦截/maxTurns/usage 累计
-- [ ] **M1 真模型 + 3 工具**: anthropic.ts 适配、read_file/write_file/bash、REPL(readline + 流式打印)
-- [ ] **M2 会话**: 持久化/严格校验恢复、`/cost`、`/resume`
-- [ ] **M3 权限 + 命令**: y/N prompter、斜杠命令规格表(`/help /model /permissions /clear`)
-- [ ] **M4 上下文**: compaction(启发式 + 模型两种 Summarizer)、系统提示词组装、edit_file/glob/grep
-- [ ] **M5 扩展工具**: web_fetch/web_search/todo/node REPL
-- [ ] **M6 深化**: 子代理、hooks(含 shell 退出码协议)、MCP stdio、工具延迟加载
+- [x] **M1 真模型 + 3 工具**: anthropic.ts 适配(流式给眼睛、终态给逻辑;thinking 块原样回传)、read_file/write_file(原子写+工作区限制)/bash(超时树杀+结构化输出)、REPL(Ctrl-C 中断当前轮、启动横幅、`/help` 命令提示、工具 ✓✗ 状态行、回合摘要)、最小 y/N prompter
+- [x] **M2 会话**: 每回合自动保存(原子写)、严格校验恢复(zod strictObject,未知字段/角色一律报错)、`/cost`、`/resume`(消息与用量一并恢复)
+- [x] **M3 权限 + 命令**: 命令规格表单一来源(帮助文本/解析/分发全从一张表生成)、`/help /model /permissions /clear`
+- [x] **M4 上下文**: compaction(消息数&token 双阈值,启发式+模型两种 Summarizer,切点只落纯文本 user 消息)、系统提示词组装(`__DYNAMIC_BOUNDARY__` + AGENTS.md/CLAUDE.md 祖先链去重截断 + git 快照)、edit_file/glob/grep
+- [x] **M5 扩展工具**: web_fetch(强制 https,回环需显式放行)、web_search(端点可注入)、todo(持久化 ~/.sigma/todos.json)、node_repl(树杀超时)
+- [x] **M6 深化**: 子代理(禁递归+32 轮封顶)、hooks(函数档 + shell 退出码 0/2/其他 协议)、MCP stdio(延迟载入、失败显式跳过)、tool_search 延迟加载、按行渲染安全边界
 
 ## 决策记录
 

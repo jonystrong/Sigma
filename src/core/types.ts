@@ -11,12 +11,16 @@ export interface TokenUsage {
  */
 export type AgentEvent
   = | { type: 'text_delta', text: string }
+    | { type: 'thinking_delta', text: string }
+    | { type: 'signature_delta', signature: string }
     | { type: 'tool_use', id: string, name: string, input: unknown }
+    | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number }
     | { type: 'usage', usage: TokenUsage }
     | { type: 'message_stop' }
 
 export type ContentBlock
   = | { type: 'text', text: string }
+    | { type: 'thinking', text: string, signature?: string }
     | { type: 'tool_use', id: string, name: string, input: unknown }
     | { type: 'tool_result', toolUseId: string, output: string, isError: boolean }
 

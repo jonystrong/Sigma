@@ -59,6 +59,7 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
       messages: session.messages,
       tools: deps.tools.definitions(),
       maxTokens: deps.maxTokens,
+      signal: deps.context.signal,
     }
     const assistant = await buildAssistantMessage(deps.model.stream(request), deps.usage, turnUsage, deps.onEvent)
     session.messages.push(assistant)
@@ -68,7 +69,15 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
       break
 
     for (const use of toolUses) {
+      const startedAt = Date.now()
       const result = await runToolUse(use, deps)
+      deps.onEvent?.({
+        type: 'tool_result',
+        toolUseId: use.id,
+        name: use.name,
+        isError: result.isError,
+        durationMs: Date.now() - startedAt,
+      })
       session.messages.push({
         role: 'user',
         content: [result],
@@ -77,7 +86,7 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
   }
 
   const autoCompacted = deps.autoCompact
-    ? await maybeAutoCompact(session, deps.autoCompact)
+    ? await maybeAutoCompact(session, deps.autoCompact, deps.usage)
     : false
 
   return {
@@ -101,6 +110,7 @@ async function buildAssistantMessage(
   let messageUsage: TokenUsage | undefined
   let sawStop = false
   let textChunks: string[] = []
+  let openThinking: { textChunks: string[], signature?: string } | null = null
 
   const flushText = (): void => {
     if (textChunks.length > 0) {
@@ -112,13 +122,35 @@ async function buildAssistantMessage(
     }
   }
 
+  const closeThinking = (): void => {
+    if (openThinking) {
+      content.push({
+        type: 'thinking',
+        text: openThinking.textChunks.join(''),
+        signature: openThinking.signature,
+      })
+      openThinking = null
+    }
+  }
+
   for await (const event of events) {
     onEvent?.(event)
     switch (event.type) {
+      case 'thinking_delta':
+        if (!openThinking)
+          openThinking = { textChunks: [] }
+        openThinking.textChunks.push(event.text)
+        break
+      case 'signature_delta':
+        if (openThinking)
+          openThinking.signature = event.signature
+        break
       case 'text_delta':
+        closeThinking()
         textChunks.push(event.text)
         break
       case 'tool_use':
+        closeThinking()
         flushText()
         content.push({
           type: 'tool_use',
@@ -138,6 +170,7 @@ async function buildAssistantMessage(
         break
     }
   }
+  closeThinking()
   flushText()
 
   if (!sawStop)
@@ -150,7 +183,10 @@ async function buildAssistantMessage(
 }
 
 /** authorize → pre-hook → execute → post-hook;每个拒绝环节都产出结构化 isError 结果 */
-async function runToolUse(use: Extract<ContentBlock, { type: 'tool_use' }>, deps: TurnDeps): Promise<ContentBlock> {
+async function runToolUse(
+  use: Extract<ContentBlock, { type: 'tool_use' }>,
+  deps: TurnDeps,
+): Promise<Extract<ContentBlock, { type: 'tool_result' }>> {
   const decision = await authorize(deps.permissions, use.name, summarizeInput(use.input), deps.prompter)
   if (!decision.allowed)
     return errorResult(use.id, { error: 'permission_denied', tool: use.name, reason: decision.reason })
@@ -179,7 +215,10 @@ async function runToolUse(use: Extract<ContentBlock, { type: 'tool_use' }>, deps
   }
 }
 
-function errorResult(toolUseId: string, payload: Record<string, unknown>): ContentBlock {
+function errorResult(
+  toolUseId: string,
+  payload: Record<string, unknown>,
+): Extract<ContentBlock, { type: 'tool_result' }> {
   return {
     type: 'tool_result',
     toolUseId,

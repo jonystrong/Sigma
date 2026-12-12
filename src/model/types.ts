@@ -6,6 +6,8 @@ export interface ModelRequest {
   messages: AgentMessage[]
   tools: Array<{ name: string, description: string, inputSchema: object }>
   maxTokens: number
+  /** 传输层中断信号(Ctrl-C 等),provider 适配器负责接给底层请求 */
+  signal?: AbortSignal
 }
 
 /**

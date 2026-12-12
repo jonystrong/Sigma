@@ -134,7 +134,7 @@ describe('runTurn', () => {
   })
 
   it('runs a single tool turn and feeds the result back', async () => {
-    const { session, deps } = setup({
+    const { session, deps, events } = setup({
       script: [
         {
           toolUse: {
@@ -169,6 +169,15 @@ describe('runTurn', () => {
     expect(session.messages[3]?.content).toEqual([
       { type: 'text', text: 'done' },
     ])
+
+    const resultEvent = events.find(e => e.type === 'tool_result')
+    expect(resultEvent).toMatchObject({
+      type: 'tool_result',
+      toolUseId: 't1',
+      name: 'echo',
+      isError: false,
+      durationMs: expect.any(Number),
+    })
   })
 
   it('chains multiple tool iterations and accumulates usage', async () => {
@@ -217,7 +226,7 @@ describe('runTurn', () => {
   })
 
   it('returns a structured permission denial the model can adapt to', async () => {
-    const { session, deps } = setup({
+    const { session, deps, events } = setup({
       script: [
         {
           toolUse: {
@@ -241,6 +250,9 @@ describe('runTurn', () => {
     expect(session.messages[3]?.content).toEqual([
       { type: 'text', text: 'understood, I will not write' },
     ])
+
+    const denialEvent = events.find(e => e.type === 'tool_result')
+    expect(denialEvent).toMatchObject({ type: 'tool_result', name: 'writer', isError: true })
   })
 
   it('escalates dangerFullAccess tools to the prompter under workspaceWrite', async () => {

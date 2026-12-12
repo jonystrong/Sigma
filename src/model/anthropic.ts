@@ -1,0 +1,168 @@
+import type { AgentEvent, AgentMessage, ContentBlock, TokenUsage } from '../core/types'
+import type { ModelClient, ModelRequest } from './types'
+// @env node
+import Anthropic from '@anthropic-ai/sdk'
+
+export interface AnthropicClientConfig {
+  /** 缺省时 SDK 自动解析 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / ant auth profile */
+  apiKey?: string
+  /** 可换网关;缺省读 ANTHROPIC_BASE_URL */
+  baseURL?: string
+  maxRetries?: number
+}
+
+export const DEFAULT_MODEL = 'claude-opus-5-5'
+/** 流式请求给足输出空间(128K 上限需流式);避免 max_tokens 截断 */
+export const DEFAULT_MAX_TOKENS = 64000
+const DEFAULT_EFFORT = 'high'
+
+/**
+ * 官方 SDK 适配:「流式给眼睛、终态给逻辑」。
+ * 原始事件逐个转成 text/thinking 增量推给 UI,finalMessage() 取完整块后
+ * 产出 tool_use / usage / message_stop。缺 message_stop 的路径由 loop 抛错兜底。
+ */
+export class AnthropicClient implements ModelClient {
+  private client: Anthropic
+
+  constructor(config: AnthropicClientConfig = {}) {
+    this.client = new Anthropic({
+      ...(config.apiKey
+        ? { apiKey: config.apiKey }
+        : {}),
+      ...(config.baseURL
+        ? { baseURL: config.baseURL }
+        : {}),
+      ...(config.maxRetries != null
+        ? { maxRetries: config.maxRetries }
+        : {}),
+    })
+  }
+
+  async* stream(req: ModelRequest): AsyncIterable<AgentEvent> {
+    const { systemExtra, rest } = takeLeadingSystem(req.messages)
+    const system = [req.system, ...systemExtra].filter(Boolean).join('\n\n')
+
+    const stream = this.client.messages.stream({
+      model: req.model,
+      max_tokens: req.maxTokens,
+      ...(system
+        ? { system }
+        : {}),
+      messages: toApiMessages(rest),
+      tools: req.tools.map(tool => ({
+        name: tool.name,
+        description: tool.description,
+        input_schema: tool.inputSchema as Anthropic.Tool.InputSchema,
+      })),
+      thinking: { type: 'adaptive', display: 'summarized' },
+      output_config: { effort: DEFAULT_EFFORT },
+      cache_control: { type: 'ephemeral' },
+    }, { signal: req.signal })
+
+    for await (const chunk of stream) {
+      if (chunk.type === 'content_block_delta') {
+        const event = deltaToEvent(chunk.delta)
+        if (event)
+          yield event
+      }
+    }
+
+    const final = await stream.finalMessage()
+    if (final.stop_reason === 'refusal') {
+      const category = final.stop_details?.category ?? 'unknown'
+      throw new Error(`model refused the request (category: ${category}); turn discarded`)
+    }
+
+    for (const block of final.content) {
+      if (block.type === 'tool_use') {
+        yield {
+          type: 'tool_use',
+          id: block.id,
+          name: block.name,
+          input: block.input,
+        }
+      }
+    }
+
+    yield {
+      type: 'usage',
+      usage: toTokenUsage(final.usage),
+    }
+    yield { type: 'message_stop' }
+  }
+}
+
+function deltaToEvent(delta: Anthropic.ContentBlockDeltaEvent['delta']): AgentEvent | null {
+  switch (delta.type) {
+    case 'text_delta':
+      return { type: 'text_delta', text: delta.text }
+    case 'thinking_delta':
+      return { type: 'thinking_delta', text: delta.thinking }
+    case 'signature_delta':
+      return { type: 'signature_delta', signature: delta.signature }
+    default:
+      return null
+  }
+}
+
+/**
+ * 压缩产物是 messages[0] 上的 system 续接消息;Messages API 不允许首条为 system,
+ * 这里把它合并进 system 参数,其余消息原样下发。
+ */
+function takeLeadingSystem(messages: AgentMessage[]): { systemExtra: string[], rest: AgentMessage[] } {
+  const systemExtra: string[] = []
+  const rest = [...messages]
+  while (rest[0]?.role === 'system') {
+    const message = rest.shift()
+    if (!message)
+      break
+    for (const block of message.content) {
+      if (block.type === 'text')
+        systemExtra.push(block.text)
+    }
+  }
+  return { systemExtra, rest }
+}
+
+function toApiMessages(messages: AgentMessage[]): Anthropic.MessageParam[] {
+  // system 角色的 content 联合类型与块消息不兼容;M1 不会产生 system 消息,整体收窄
+  return messages.map(message => ({
+    role: message.role as Anthropic.MessageParam['role'],
+    content: message.content.map(toApiBlock).filter(block => block !== null),
+  })) as Anthropic.MessageParam[]
+}
+
+function toApiBlock(block: ContentBlock): Anthropic.ContentBlockParam | null {
+  switch (block.type) {
+    case 'text':
+      return { type: 'text', text: block.text }
+    case 'thinking':
+      // 缺 signature 的 thinking 块无法通过 preserved-thinking 校验,只能弃置
+      return block.signature
+        ? { type: 'thinking', thinking: block.text, signature: block.signature }
+        : null
+    case 'tool_use':
+      return {
+        type: 'tool_use',
+        id: block.id,
+        name: block.name,
+        input: block.input as Anthropic.ToolUseBlockParam['input'],
+      }
+    case 'tool_result':
+      return {
+        type: 'tool_result',
+        tool_use_id: block.toolUseId,
+        content: block.output,
+        is_error: block.isError,
+      }
+  }
+}
+
+function toTokenUsage(usage: Anthropic.Usage): TokenUsage {
+  return {
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    cacheReadTokens: usage.cache_read_input_tokens || undefined,
+    cacheCreationTokens: usage.cache_creation_input_tokens || undefined,
+  }
+}
