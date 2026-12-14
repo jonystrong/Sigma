@@ -18,6 +18,12 @@ describe('writeFileTool', () => {
     const result = await writeFileTool.execute({ path: 'a/b/c.txt', content: '内容' }, ctx)
     expect(result.isError).toBeFalsy()
     expect(JSON.parse(result.output)).toMatchObject({ ok: true, bytes: 6 })
+    expect(result.meta?.change).toMatchObject({
+      path: join(ctx.cwd, 'a/b/c.txt'),
+      before: '',
+      after: '内容',
+      status: 'created',
+    })
 
     const written = await readFile(join(ctx.cwd, 'a/b/c.txt'), 'utf8')
     expect(written).toBe('内容')
@@ -27,7 +33,12 @@ describe('writeFileTool', () => {
     const ctx = await sandbox()
     await writeFile(join(ctx.cwd, 'f.txt'), 'old', 'utf8')
 
-    await writeFileTool.execute({ path: 'f.txt', content: 'new content' }, ctx)
+    const result = await writeFileTool.execute({ path: 'f.txt', content: 'new content' }, ctx)
+    expect(result.meta?.change).toMatchObject({
+      before: 'old',
+      after: 'new content',
+      status: 'modified',
+    })
 
     expect(await readFile(join(ctx.cwd, 'f.txt'), 'utf8')).toBe('new content')
     expect(await readdir(ctx.cwd)).not.toContain(expect.stringMatching(/\.tmp$/))

@@ -1,10 +1,23 @@
-import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
 import { computed, reactive } from 'vue'
+import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
 
 interface Notice {
   level: 'info' | 'warn' | 'error'
   text: string
+}
+
+/** 右侧工具栏标签类型 */
+export type ToolTabKind = 'home' | 'browser' | 'files' | 'changes' | 'diff' | 'file'
+
+/** 右侧工具栏标签;状态放全局,折叠工具栏/切换会话都保留 */
+export interface ToolTab {
+  id: string
+  label: string
+  kind: ToolTabKind
+  changeId?: string
+  path?: string
 }
 
 type ThemeMode = 'light' | 'dark'
@@ -42,8 +55,15 @@ export interface SigmaState {
   notices: Notice[]
   setupNeeded: boolean
   sidebarVisible: boolean
-  /** 右侧工具栏展开状态(内容待定,先占位空白侧栏) */
+  /** 右侧工具栏展开状态 */
   toolbarVisible: boolean
+  /** 工具栏标签页与激活项;全局持有,折叠/切会话不销毁 */
+  toolbarTabs: ToolTab[]
+  toolbarActiveTabId: string
+  /** 终端打开失败的错误提示;成功时不提示 */
+  toolbarTerminalMessage: string
+  /** 右侧工具栏全屏:占满标题栏以下的主区域(隐藏左侧栏与对话列) */
+  toolbarFullscreen: boolean
   /** 侧边栏宽度(px),拖拽右边缘调整,localStorage 持久化 */
   sidebarWidth: number
   /** 右侧工具栏宽度(px),拖拽左边缘调整,localStorage 持久化 */
@@ -75,6 +95,10 @@ export interface SigmaState {
   collapsedGroups: string[]
   /** 正在进行中的会话 id 列表(后台会话仍在输出时用于侧栏标记) */
   runningSessionIds: string[]
+  /** 当前会话的文件变更记录(右侧工具栏查看 diff);各会话独立存储于引擎侧 */
+  fileChanges: FileChangeRecord[]
+  /** 对话内点“查看变更”时,请求工具栏打开指定 diff */
+  toolbarChangeRequest: string | null
   /** 当前显示会话中正在积累的轮次序号(事件流写入用) */
   pendingTurn: number | null
 }
@@ -103,6 +127,12 @@ export const state = reactive<SigmaState>({
   setupNeeded: false,
   sidebarVisible: true,
   toolbarVisible: false,
+  toolbarTabs: [
+    { id: 'tab-1', label: '新标签页', kind: 'home' },
+  ],
+  toolbarActiveTabId: 'tab-1',
+  toolbarTerminalMessage: '',
+  toolbarFullscreen: false,
   sidebarWidth: 240,
   toolbarWidth: 280,
   modelPanelVisible: false,
@@ -121,6 +151,8 @@ export const state = reactive<SigmaState>({
   groupMeta: {},
   collapsedGroups: [],
   runningSessionIds: [],
+  fileChanges: [],
+  toolbarChangeRequest: null,
   pendingTurn: null,
 })
 
@@ -129,6 +161,54 @@ export const state = reactive<SigmaState>({
  * 切到别的会话时不清空当前会话的状态,切回来时原样恢复。
  */
 const sessionViews = new Map<string, SessionView>()
+
+/** 各会话变更记录的内存缓存:键为 sessionId;持久层在引擎侧(~/.sigma/changes/<sessionId>.json) */
+const fileChangeCache = new Map<string, FileChangeRecord[]>()
+
+/** 每个会话保留的变更记录上限(与引擎侧 MAX_FILE_CHANGES_PER_SESSION 一致) */
+const FILE_CHANGES_CAP = 200
+
+/** 取某会话的变更记录缓存列表(无则建空列表) */
+function changesOf(sessionId: string): FileChangeRecord[] {
+  let list = fileChangeCache.get(sessionId)
+  if (!list) {
+    list = []
+    fileChangeCache.set(sessionId, list)
+  }
+  return list
+}
+
+/** toolUseId -> 按文件聚合后的变更 id;一条文件记录可对应多次编辑调用 */
+const fileChangeToolIds = new Map<string, string>()
+const toolChangeKey = (sessionId: string, toolUseId: string): string => `${sessionId}:${toolUseId}`
+
+/** 只认最后一次装载请求,避免快速切会话时旧会话记录异步覆盖新会话 */
+let fileChangesLoadSeq = 0
+
+/** 装载指定会话的持久化变更记录(命中缓存零开销);完成后若仍是当前会话则刷入视图 */
+async function restoreFileChanges(sessionId: string): Promise<void> {
+  const seq = ++fileChangesLoadSeq
+  if (!fileChangeCache.has(sessionId)) {
+    try {
+      fileChangeCache.set(sessionId, await sigma().listFileChanges(sessionId))
+    }
+    catch (error) {
+      pushError(error instanceof Error
+        ? error.message
+        : String(error))
+      return
+    }
+  }
+  if (seq !== fileChangesLoadSeq)
+    return
+  for (const record of changesOf(sessionId))
+    fileChangeToolIds.set(toolChangeKey(sessionId, record.toolUseId), record.id)
+  if (sessionId === currentSessionId()) {
+    state.fileChanges = [
+      ...changesOf(sessionId),
+    ]
+  }
+}
 
 /** 当前展示的会话 id(与 state.snapshot?.sessionId 同步) */
 let activeSessionId = ''
@@ -158,9 +238,12 @@ function viewOf(sessionId: string): SessionView {
   return view
 }
 
-/** 当前显示的会话 id */
+/**
+ * 当前显示的会话 id。activeSessionId 在切会话时同步更新,
+ * snapshot 是异步拉取的,不能拿它做路由依据,否则会短暂显示上一个会话的变更记录。
+ */
 function currentSessionId(): string {
-  return state.snapshot?.sessionId ?? activeSessionId
+  return activeSessionId || state.snapshot?.sessionId || ''
 }
 
 /** 从 state 抽取当前会话视图并存入缓存(切换前调用) */
@@ -342,9 +425,130 @@ export function toggleSidebar(): void {
   state.sidebarVisible = !state.sidebarVisible
 }
 
-/** 切换右侧工具栏显隐(内容待定,先占位空白侧栏) */
+/** 切换右侧工具栏显隐(标签状态保留在全局 state,不随显隐销毁) */
 export function toggleToolbar(): void {
   state.toolbarVisible = !state.toolbarVisible
+  // 收起时必须退出全屏,否则对话列和左栏仍被隐藏,整页看起来空白
+  if (!state.toolbarVisible)
+    state.toolbarFullscreen = false
+}
+
+/** 切换右侧工具栏全屏(标签状态保留,退出全屏后原样恢复) */
+export function toggleToolbarFullscreen(): void {
+  state.toolbarFullscreen = !state.toolbarFullscreen
+  if (state.toolbarFullscreen)
+    state.toolbarVisible = true
+}
+
+let toolbarTabSeq = 1
+
+/** 当前激活的工具栏标签(激活 id 失效时回退第一个) */
+export const toolbarActiveTab = computed<ToolTab | undefined>(
+  () => state.toolbarTabs.find(tab => tab.id === state.toolbarActiveTabId) ?? state.toolbarTabs[0],
+)
+
+function toolTabBasename(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path
+}
+
+/** 新建工具栏标签并激活 */
+export function newToolbarTab(): void {
+  const id = `tab-${++toolbarTabSeq}`
+  state.toolbarTabs.push({ id, label: `新标签页`, kind: 'home' })
+  state.toolbarActiveTabId = id
+}
+
+export function setToolbarActiveTab(id: string): void {
+  state.toolbarActiveTabId = id
+}
+
+/**
+ * 关闭标签。最后一个标签时不销毁它,只收起工具栏,
+ * 这样重新展开仍能回到之前的窗口,也不会出现“先建新标签再销毁旧标签”。
+ */
+export function closeToolbarTab(id: string): void {
+  const index = state.toolbarTabs.findIndex(tab => tab.id === id)
+  if (index < 0)
+    return
+  if (state.toolbarTabs.length === 1) {
+    state.toolbarVisible = false
+    state.toolbarFullscreen = false
+    return
+  }
+  state.toolbarTabs.splice(index, 1)
+  if (state.toolbarActiveTabId === id)
+    state.toolbarActiveTabId = state.toolbarTabs[Math.min(index, state.toolbarTabs.length - 1)]!.id
+}
+
+/** 把当前标签切到指定功能视图 */
+export function showInToolbarTab(kind: ToolTabKind, label: string, payload: Partial<ToolTab> = {}): void {
+  const tab = toolbarActiveTab.value
+  if (!tab)
+    return
+  tab.kind = kind
+  tab.label = label
+  delete tab.changeId
+  delete tab.path
+  Object.assign(tab, payload)
+}
+
+/** 在新标签中打开文件预览 */
+export function openToolbarFile(path: string): void {
+  const id = `tab-${++toolbarTabSeq}`
+  state.toolbarTabs.push({
+    id,
+    label: toolTabBasename(path) || path,
+    kind: 'file',
+    path,
+  })
+  state.toolbarActiveTabId = id
+}
+
+/** 在新标签中打开指定变更的 diff;同一变更已打开时直接激活那个标签 */
+export function showToolbarDiff(changeId: string): void {
+  const existing = state.toolbarTabs.find(tab => tab.kind === 'diff' && tab.changeId === changeId)
+  if (existing) {
+    state.toolbarActiveTabId = existing.id
+    return
+  }
+  const change = state.fileChanges.find(item => item.id === changeId)
+  const id = `tab-${++toolbarTabSeq}`
+  state.toolbarTabs.push({
+    id,
+    label: change
+      ? toolTabBasename(change.path)
+      : '变更详情',
+    kind: 'diff',
+    changeId,
+  })
+  state.toolbarActiveTabId = id
+}
+
+/** 清空当前会话的持久化变更记录(引擎侧同步删除存盘文件) */
+export async function clearFileChanges(): Promise<void> {
+  const id = currentSessionId()
+  fileChangeCache.delete(id)
+  for (const key of [
+    ...fileChangeToolIds.keys(),
+  ]) {
+    if (key.startsWith(`${id}:`))
+      fileChangeToolIds.delete(key)
+  }
+  state.fileChanges = []
+  try {
+    await sigma().clearFileChanges(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 对话区请求工具栏展示某个变更的 diff */
+export function openToolbarChange(changeId: string): void {
+  state.toolbarVisible = true
+  state.toolbarChangeRequest = changeId
 }
 
 const SIDEBAR_WIDTH_KEY = 'sigma-sidebar-width'
@@ -561,7 +765,7 @@ export async function searchAcrossSessions(query: string): Promise<void> {
   try {
     const hits = await sigma().searchSessions(q)
     // 当前会话的命中已经由日志区过滤展示,这里只留其他会话,避免重复
-    const others = hits.filter(hit => hit.sessionId !== state.snapshot?.sessionId)
+    const others = hits.filter(hit => hit.sessionId !== currentSessionId())
     if (seq === searchSeq)
       state.searchResults = others
   }
@@ -681,7 +885,7 @@ export async function fetchModels(baseURL: string, apiKey: string): Promise<stri
 }
 
 /** 把一个 agent 增量事件写入其所属会话的视图 */
-function applyAgentEvent(e: AgentEvent, view: SessionView): void {
+function applyAgentEvent(e: AgentEvent, view: SessionView, sessionId: string): void {
   const turn = view.pendingTurn ?? undefined
   switch (e.type) {
     case 'text_delta':
@@ -698,10 +902,13 @@ function applyAgentEvent(e: AgentEvent, view: SessionView): void {
         name: e.name,
         inputPreview: preview(JSON.stringify(e.input) ?? ''),
         turn,
+        toolUseId: e.id,
       }, view)
       break
-    case 'tool_result':
+    case 'tool_result': {
       view.activeTool = null
+      const changeId = fileChangeToolIds.get(toolChangeKey(sessionId, e.toolUseId))
+        ?? changesOf(sessionId).find(item => item.toolUseId === e.toolUseId)?.id
       pushEntry({
         kind: 'toolResult',
         name: e.name,
@@ -709,8 +916,13 @@ function applyAgentEvent(e: AgentEvent, view: SessionView): void {
         duration: formatDuration(e.durationMs),
         preview: preview(e.preview ?? ''),
         turn,
+        toolUseId: e.toolUseId,
+        ...(changeId
+          ? { changeId }
+          : {}),
       }, view)
       break
+    }
     case 'usage':
       view.totals.inputTokens += e.usage.inputTokens
       view.totals.outputTokens += e.usage.outputTokens
@@ -727,6 +939,12 @@ function focusView(sessionId: string): void {
     cacheCurrentView()
   activeSessionId = sessionId
   restoreView(sessionId)
+  // 立刻切到目标会话的缓存,避免异步装载期间还显示上一个会话的变更记录
+  state.fileChanges = [
+    ...changesOf(sessionId),
+  ]
+  // 变更记录按会话取:命中缓存零开销,未命中从引擎装载
+  void restoreFileChanges(sessionId)
   disarmRemoveSession()
   void refreshSnapshot()
   void refreshSessions()
@@ -736,6 +954,19 @@ function focusView(sessionId: string): void {
       void refreshTurns(sessionId)
     })
   }
+}
+
+/** file-change 事件:按文件聚合入会话缓存(引擎侧同步落盘);当前会话即时刷新视图 */
+function handleFileChange(event: Extract<EngineEvent, { type: 'file-change' }>): void {
+  const list = changesOf(event.sessionId)
+  const record = mergeFileChange(list, event.sessionId, event.toolUseId, event.change, event.at)
+  // 同文件多次编辑对应多个 toolUseId,都指向这一条文件记录
+  fileChangeToolIds.set(toolChangeKey(event.sessionId, event.toolUseId), record.id)
+  if (list.length > FILE_CHANGES_CAP)
+    list.length = FILE_CHANGES_CAP
+  // 当前会话即时刷新视图;后台会话只进缓存,切回时可见
+  if (event.sessionId === currentSessionId())
+    state.fileChanges = [...list]
 }
 
 function handleEvent(event: EngineEvent): void {
@@ -770,7 +1001,10 @@ function handleEvent(event: EngineEvent): void {
       break
     }
     case 'agent-event':
-      applyAgentEvent(event.event, viewOf(event.sessionId))
+      applyAgentEvent(event.event, viewOf(event.sessionId), event.sessionId)
+      break
+    case 'file-change':
+      handleFileChange(event)
       break
     case 'turn-end': {
       const view = viewOf(event.sessionId)
@@ -840,6 +1074,7 @@ export async function bootstrap(): Promise<void> {
   // 以引擎当前会话作为初始显示视图,并装载其历史
   activeSessionId = state.snapshot?.sessionId ?? ''
   await loadHistory(activeSessionId)
+  await restoreFileChanges(activeSessionId)
   await Promise.all([
     runningSessions(),
     loadModels(),
@@ -853,7 +1088,7 @@ export async function bootstrap(): Promise<void> {
 }
 
 /** 拉取引擎侧正在运行的会话列表(启动同步 + 事件驱动之外的兜底) */
-export async function runningSessions(): Promise<void> {
+async function runningSessions(): Promise<void> {
   try {
     state.runningSessionIds = await sigma().runningSessions()
   }
@@ -1139,6 +1374,8 @@ export async function removeSession(id: string): Promise<void> {
       : String(error))
     return
   }
+  // 会话已删,其变更记录缓存一并丢弃(引擎侧存盘文件同步删除)
+  fileChangeCache.delete(id)
   disarmRemoveSession()
   await refreshSessions()
 }
@@ -1255,6 +1492,7 @@ export async function removeGroup(cwd: string): Promise<void> {
   for (const id of ids) {
     try {
       await sigma().removeSession(id)
+      fileChangeCache.delete(id)
     }
     catch (error) {
       pushError(error instanceof Error

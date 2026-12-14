@@ -5,6 +5,19 @@ export interface TokenUsage {
   cacheCreationTokens?: number
 }
 
+/** 文件变更状态:由写入类工具在 meta 中上报,仅供 UI 展示 diff,不进模型上下文 */
+export type FileChangeStatus = 'created' | 'modified' | 'deleted'
+
+export interface FileChange {
+  /** 工作区内的绝对路径 */
+  path: string
+  /** 写入前内容;新建文件为空串 */
+  before: string
+  /** 写入后内容;删除文件为空串 */
+  after: string
+  status: FileChangeStatus
+}
+
 /**
  * 模型产出的统一事件流:渲染层与 loop 都只消费这一种表达。
  * 契约:流必须以 message_stop 结尾,否则视为传输错误。
@@ -14,7 +27,7 @@ export type AgentEvent
     | { type: 'thinking_delta', text: string }
     | { type: 'signature_delta', signature: string }
     | { type: 'tool_use', id: string, name: string, input: unknown }
-    | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number, preview?: string }
+    | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number, preview?: string, meta?: Record<string, unknown> }
     | { type: 'usage', usage: TokenUsage }
     | { type: 'message_stop' }
 

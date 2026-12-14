@@ -1,13 +1,127 @@
 import type { WebContents } from 'electron'
 import type { AgentEngine, EngineEvent, GroupMeta } from '../../src/agent/types'
 import type { PermissionMode } from '../../src/permissions/types'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 // @env node
 import { homedir } from 'node:os'
-import { basename, dirname } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import process from 'node:process'
+import { pathToFileURL } from 'node:url'
 import { dialog, ipcMain, shell } from 'electron'
 import { createAgentEngine } from '../../src/agent/engine'
+
+interface WorkspaceEntry {
+  name: string
+  path: string
+  kind: 'file' | 'directory'
+  size?: number
+  children?: WorkspaceEntry[]
+}
+
+/** 查看文件夹时默认跳过依赖与构建产物,避免把树撑爆 */
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'out',
+  'release',
+  'dist',
+  'build',
+  'coverage',
+  '.cache',
+])
+const MAX_WORKSPACE_ENTRIES = 800
+const PREVIEW_MAX_CHARS = 200000
+const BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.bmp',
+  '.pdf',
+  '.zip',
+  '.gz',
+  '.7z',
+  '.rar',
+  '.exe',
+  '.dll',
+  '.so',
+  '.dylib',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.mp3',
+  '.mp4',
+  '.mov',
+  '.wasm',
+])
+
+/** 所有路径先做工作区内校验,阻止渲染层借预览读取任意文件 */
+function insideWorkspace(root: string, requested: string): string {
+  const base = resolve(root)
+  const target = resolve(requested)
+  const rel = relative(base, target)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel))
+    throw new Error(`路径不在工作区内: ${requested}`)
+  return target
+}
+
+async function scanWorkspace(
+  dir: string,
+  depth: number,
+  counter: { value: number, truncated: boolean },
+): Promise<WorkspaceEntry[]> {
+  if (depth > 6 || counter.value >= MAX_WORKSPACE_ENTRIES)
+    return []
+  const items = await readdir(dir, { withFileTypes: true })
+  items.sort((a, b) => {
+    if (a.isDirectory() !== b.isDirectory()) {
+      return a.isDirectory()
+        ? -1
+        : 1
+    }
+    return a.name.localeCompare(b.name, 'zh-CN')
+  })
+  const entries: WorkspaceEntry[] = []
+  for (const item of items) {
+    if (counter.value >= MAX_WORKSPACE_ENTRIES) {
+      counter.truncated = true
+      break
+    }
+    if (IGNORED_DIRS.has(item.name))
+      continue
+    const full = join(dir, item.name)
+    if (item.isDirectory()) {
+      const children = await scanWorkspace(full, depth + 1, counter)
+      counter.value++
+      entries.push({
+        name: item.name,
+        path: full,
+        kind: 'directory',
+        ...(children.length > 0
+          ? { children }
+          : {}),
+      })
+    }
+    else if (item.isFile()) {
+      counter.value++
+      const info = await stat(full).catch(() => null)
+      entries.push({
+        name: item.name,
+        path: full,
+        kind: 'file',
+        ...(info
+          ? { size: info.size }
+          : {}),
+      })
+    }
+  }
+  return entries
+}
 
 /** 引擎宿主:在主进程持有 AgentEngine,经 IPC 暴露给渲染层 */
 export async function createEngineHost(): Promise<{ attach: (webContents: WebContents) => void }> {
@@ -34,6 +148,8 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
   ipcMain.handle('sigma:rewind-turn', (_event, index: number) => engine.rewindToTurn(index))
   ipcMain.handle('sigma:fork-turn', (_event, index: number) => engine.forkFromTurn(index))
   ipcMain.handle('sigma:search-sessions', (_event, query: string) => engine.searchSessions(query))
+  ipcMain.handle('sigma:list-file-changes', (_event, sessionId?: string) => engine.listFileChanges(sessionId))
+  ipcMain.handle('sigma:clear-file-changes', (_event, sessionId?: string) => engine.clearFileChanges(sessionId))
   ipcMain.handle('sigma:resume-session', (_event, id: string) => engine.resumeSession(id))
   ipcMain.handle('sigma:remove-session', (_event, id: string) => engine.removeSession(id))
   ipcMain.handle('sigma:get-models', () => engine.getModels())
@@ -120,6 +236,136 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
       truncated: content.length > ATTACHMENT_MAX_CHARS,
       content: content.slice(0, ATTACHMENT_MAX_CHARS),
     }
+  })
+
+  // 右侧工具栏:列出当前工作目录的文件树(跳过依赖/构建目录并限制节点数)
+  ipcMain.handle('sigma:list-workspace-files', async () => {
+    const root = resolve(engine.cwd)
+    const counter = { value: 0, truncated: false }
+    return {
+      root,
+      entries: await scanWorkspace(root, 0, counter),
+      truncated: counter.truncated,
+      ignored: [...IGNORED_DIRS],
+    }
+  })
+
+  // 文件预览:限制在工作区内;二进制与超大文件只给提示,不把乱码塞进 UI
+  ipcMain.handle('sigma:read-workspace-file', async (_event, requested: string) => {
+    const target = insideWorkspace(engine.cwd, requested)
+    const info = await stat(target).catch(() => null)
+    if (!info || info.isDirectory())
+      throw new Error(`不是可预览的文件: ${requested}`)
+    const ext = extname(target).toLowerCase()
+    if (BINARY_EXTENSIONS.has(ext)) {
+      return {
+        path: target,
+        name: basename(target),
+        content: '二进制文件,暂不支持在标签页内预览。',
+        truncated: false,
+        isBinary: true,
+      }
+    }
+    const buffer = await readFile(target)
+    if (buffer.includes(0)) {
+      return {
+        path: target,
+        name: basename(target),
+        content: '检测到二进制内容,暂不支持在标签页内预览。',
+        truncated: false,
+        isBinary: true,
+      }
+    }
+    const content = buffer.toString('utf8')
+    return {
+      path: target,
+      name: basename(target),
+      content: content.slice(0, PREVIEW_MAX_CHARS),
+      truncated: content.length > PREVIEW_MAX_CHARS,
+      isBinary: false,
+    }
+  })
+
+  // 一键打开当前目录的终端;优先系统终端,失败则退回资源管理器
+  ipcMain.handle('sigma:open-workspace-terminal', async () => {
+    const cwd = resolve(engine.cwd)
+    const fallback = (): void => {
+      void shell.openPath(cwd)
+    }
+    const launch = (command: string, args: string[]): void => {
+      try {
+        const child = spawn(command, args, {
+          cwd,
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: false,
+        })
+        child.once('error', fallback)
+        child.unref()
+      }
+      catch {
+        fallback()
+      }
+    }
+    if (process.platform === 'win32') {
+      const safeCwd = cwd.replaceAll('\'', '\'\'')
+      launch('cmd.exe', [
+        '/c',
+        'start',
+        '',
+        'powershell.exe',
+        '-NoExit',
+        '-Command',
+        `Set-Location -LiteralPath '${safeCwd}'`,
+      ])
+    }
+    else if (process.platform === 'darwin') {
+      launch('open', ['-a', 'Terminal', cwd])
+    }
+    else {
+      launch('x-terminal-emulator', ['--working-directory', cwd])
+    }
+  })
+
+  // 预览地址解析:显式 URL > 工作区 index.html > 开发服务器端口 > 目录兜底。
+  // 内嵌预览只取地址,不主动打开外部程序;系统浏览器按钮才调用 open-browser-preview。
+  const resolvePreviewTarget = async (url?: string): Promise<{ kind: 'url' | 'file' | 'folder', target: string }> => {
+    const cwd = resolve(engine.cwd)
+    if (url && /^https?:\/\//i.test(url))
+      return { kind: 'url', target: url }
+    for (const candidate of [
+      join(cwd, 'index.html'),
+      join(cwd, 'dist', 'index.html'),
+      join(cwd, 'build', 'index.html'),
+    ]) {
+      if (existsSync(candidate))
+        return { kind: 'file', target: pathToFileURL(candidate).href }
+    }
+    const packageFile = join(cwd, 'package.json')
+    if (existsSync(packageFile)) {
+      let port = 5173
+      try {
+        const pkg = JSON.parse(await readFile(packageFile, 'utf8')) as { scripts?: Record<string, string> }
+        if (/3000/.test(pkg.scripts?.dev ?? ''))
+          port = 3000
+      }
+      catch {
+        // 解析失败时仍按 Vite 默认端口尝试
+      }
+      return { kind: 'url', target: `http://localhost:${port}` }
+    }
+    return { kind: 'folder', target: cwd }
+  }
+
+  ipcMain.handle('sigma:resolve-browser-preview', (_event, url?: string) => resolvePreviewTarget(url))
+
+  ipcMain.handle('sigma:open-browser-preview', async (_event, url?: string) => {
+    const result = await resolvePreviewTarget(url)
+    if (result.kind === 'folder')
+      await shell.openPath(result.target)
+    else
+      await shell.openExternal(result.target)
+    return result
   })
 
   return { attach }

@@ -65,6 +65,16 @@ export function renderMarkdown(text: string): string {
   return md.render(text)
 }
 
+/** 文件预览用的语法高亮;未知语言退回转义纯文本 */
+export function highlightCode(code: string, lang: string): string {
+  const language = hljs.getLanguage(lang)
+    ? lang
+    : ''
+  return language
+    ? hljs.highlight(code, { language }).value
+    : md.utils.escapeHtml(code)
+}
+
 /**
  * 流式安全边界:把半截流文本切成「稳定段 + 尾部」。
  * 稳定段(完整段落、无未闭合代码围栏)走 markdown 渲染;

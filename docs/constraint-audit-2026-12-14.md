@@ -7,12 +7,13 @@
 
 ## 结论速览
 
-| 约束 | 判定 | 阻断级问题 | 最严重问题 |
-|---|---|---|---|
-| C1 受控边界与权限收缩 | 部分具备 | 3 | 全自动模式一键切换，零确认、零审计 |
-| C2 压缩 + 完整记忆 + 索引 + 反查 | 不具备 | 4 | 压缩是**销毁式**的：被压掉的原文从未落盘 |
-| C3 固定执行流水线 | 不具备 | 5 | loop 是"模型自由决策"单段式，无阶段、无步骤、无挂起 |
-| C4 可追踪 / 可中断 / 断点续跑 / 步骤思考态 | 部分具备 | 4 | 中断即丢弃半截回复，无断点，无法续跑 |
+| 约束                          | 判定   | 阻断级问题 | 最严重问题                         |
+| --------------------------- | ---- | ----- | ----------------------------- |
+| C1 受控边界与权限收缩                | 部分具备 | 3     | 全自动模式一键切换，零确认、零审计             |
+| C2 压缩 + 完整记忆 + 索引 + 反查      | 不具备  | 4     | 压缩是**销毁式**的：被压掉的原文从未落盘        |
+| C3 固定执行流水线                  | 不具备  | 5     | loop 是"模型自由决策"单段式，无阶段、无步骤、无挂起 |
+| C4 可追踪 / 可中断 / 断点续跑 / 步骤思考态 | 部分具备 | 4     | 中断即丢弃半截回复，无断点，无法续跑            |
+|                             |      |       |                               |
 
 一句话结论：**harness 层（工具、权限偏序、会话、事件流）是合格且干净的；治理层（边界门禁、记忆归档、流水线、断点）基本是空白的。** 四条约束里只有 C1 和 C4 各有一半地基，C2/C3 需要新建模块。
 
@@ -25,7 +26,7 @@
 **不合理之处**：
 
 1. **全自动模式没有门禁（最严重）**
-   `commands/index.ts:199` 直接 `ctx.deps.permissions.mode = target`；`desktop/renderer/src/store.ts:770-783` 一次点击即写引擎。`allow` 在 `policy.ts:27-28` 是第一优先分支——一旦切过去，连 MCP 未知工具（`registry.requiredFor` 兜底 `dangerFullAccess`）也零确认执行。这违反"全自动模式需要用户确认才开启"。
+   `commands/index.ts:199` 直接 `ctx.deps.permissions.mode = target`；`desktop/renderer/src/store.ts:770-783` 一次点击即写引擎。`allow` 在 `policy.ts:27-28` 是第一优先分支，一旦切过去，连 MCP 未知工具（`registry.requiredFor` 兜底 `dangerFullAccess`）也零确认执行。这违反"全自动模式需要用户确认才开启"。
 2. **敏感操作仍由 agent 执行**
    bash 本质是"模型写命令 → 用户 y/N → **agent 跑**"。约束要求收缩为"用户执行"，当前没有任何 handoff 通道（不给完整命令复制、不回收执行结果）。
 3. **授权信息不足以做判断**
@@ -41,12 +42,12 @@
 
 ## C2 上下文压缩 / 完整记忆 / 索引 / 反查
 
-**已具备**：双阈值判定、`HeuristicSummarizer`/`ModelSummarizer` 两档、切点只落纯文本 user 消息（`compaction/index.ts:54-63`）——这几处设计是对的，可以保留。
+**已具备**：双阈值判定、`HeuristicSummarizer`/`ModelSummarizer` 两档、切点只落纯文本 user 消息（`compaction/index.ts:54-63`），这几处设计是对的，可以保留。
 
 **不合理之处**：
 
 1. **销毁式压缩，原文永久丢失（最严重）**
-   `compaction/index.ts:41-49` 直接 `session.messages = [system 摘要, ...kept]`；紧接着 `agent/engine.ts:443-446` 的 `persistAsync()` 用当前 `session.messages` 覆盖会话文件。被压掉的几百条消息**没有任何一份副本**——约束要求的"完整上下文记忆"目前为零。
+   `compaction/index.ts:41-49` 直接 `session.messages = [system 摘要, ...kept]`；紧接着 `agent/engine.ts:443-446` 的 `persistAsync()` 用当前 `session.messages` 覆盖会话文件。被压掉的几百条消息**没有任何一份副本**，约束要求的"完整上下文记忆"目前为零。
 2. **没有记忆文件夹、没有索引**
    `~/.sigma/` 下只有 `sessions/ config.json credentials.json todos.json mcp.json`。（`.workbuddy/memory/*.md` 是 Claude Code 侧的手写笔记，不是引擎管理的记忆。）
 3. **摘要不能反查**
@@ -66,9 +67,9 @@
 |---|---|---|
 | message → 摘要 | 只有会话标题（24 字截断，非任务摘要），不进模型 | `session/store.ts:277-284` |
 | 按摘要分步骤 | 无计划对象；`todo_write` 是用户级待办，不进 loop、不强制 | `tools/todo.ts` |
-| 先查用户指定位置是否有对应步骤文件 | 无此逻辑 | — |
+| 先查用户指定位置是否有对应步骤文件 | 无此逻辑 | 无 |
 | 没有则扫最外层找相似命名目录→递归 | 只有无策略的 `glob`/`grep`，无相似度打分、无候选留痕 | `tools/glob.ts`、`tools/grep.ts` |
-| 全找不到则挂起，后续步骤命中再引用 | 无 `suspended` 状态、无 `resolve` 通道 | — |
+| 全找不到则挂起，后续步骤命中再引用 | 无 `suspended` 状态、无 `resolve` 通道 | 无 |
 | 编辑前先发现可用 skill/工具/第三方 | `tool_search` 只服务延迟工具加载，不是"动手前的强制探测"；引擎无 skill 概念，无 `which` 探测 | `tools/tool-search.ts` |
 | 编辑后校验语法 / 是否符合分解步骤 | 写文件只回 `{ok, path, bytes}`，无语法、无类型、无意图核对 | `write-file.ts:43-50`、`edit-file.ts:65-70` |
 | 完成后与原始 message 比对 | 无验收阶段；`TurnSummary` 只有 `iterations/usage` | `core/types.ts:33-40` |
@@ -86,7 +87,7 @@
 1. **中断即丢弃**
    `agent/engine.ts:411-414` 明确「已中断；本轮未完成的回复已丢弃」，且不留任何"执行到第几步、正在跑哪个工具、参数是什么"。约束要求保留中断点。
 2. **断点不落盘**
-   中断点只存在于内存 `AbortController`；关窗/崩溃全失。同时 `runTurn` 开头已 push 用户消息（`loop.ts:38-43`），中断后留下一条无回复的 user 消息，下一轮变成连续两条 user——`forkFromTurn` 里专门补偿这个现象（`engine.ts:574-580`），说明这是个已知的脏状态。
+   中断点只存在于内存 `AbortController`；关窗/崩溃全失。同时 `runTurn` 开头已 push 用户消息（`loop.ts:38-43`），中断后留下一条无回复的 user 消息，下一轮变成连续两条 user，`forkFromTurn` 里专门补偿这个现象（`engine.ts:574-580`），说明这是个已知的脏状态。
 3. **只有轮级状态，没有步级**
    `TurnSummary` 是 `{iterations, usage, autoCompacted}`；`computeTurns` 只能切到"轮"（`session/turns.ts`）；撤回/分叉都是轮级。没有 `pending/running/waiting-user/done/failed/suspended/skipped` 这套步骤状态。
 4. **思考过程存在但不归属**
@@ -110,9 +111,18 @@
 
 ## 与新版 skill 的对应
 
-四条约束已写成 SKILL.md v2 的 §2 红线与 §13 对照表，每条都带"机器可判的验收标准"，避免落成口号：
+四条约束已写成 SKILL.md v2/v3 的 §2 红线与 §13 对照表，每条都带"机器可判的验收标准"，避免落成口号：
 
 - R1 → §6.4 权限与门禁、§7 审计格式
 - R2 → §6.6 archive-first 压缩、§6.7 记忆层、§7 记忆目录与索引格式
 - R3 → §6.8 七阶段流水线、§6.3 工具敏感度与 handoff
 - R4 → §6.9 断点/追踪/中断语义、§7 checkpoint 与 trace 格式
+
+## 补记(v3,同日)
+
+工作区新增代码(变更追踪、右侧工具面、工作区预览、并发会话)已补进 skill v3(§5.16-18、§6.10-§6.11、M7),但要说明:它**只改善了"事后可审",没有改变本报告的判定**。
+
+- 变更追踪(`meta.change` → `file-change` → `~/.sigma/changes/<sid>.json`)让"agent 改了什么"第一次可回看、可下载 patch —— 这是 C1-5「无审计」的一半解药(仅编辑维度),**权限决策与模式切换仍未落盘**。
+- 右侧工具面的四项宿主能力(读工作区文件 / 开终端 / 内嵌预览 / 开外部浏览器)全部**只由用户点击触发**、不注册为工具 —— 这是 C1 的正确姿势,可直接作为 R1「门在代码里」的样板。
+- 并发会话(≤3)引入了新的串台风险面,已写成 §6.10 契约 + 铁律 18。
+- C2(记忆归档)、C3(七阶段流水线)、C4(断点续跑)仍为空白,优先级不变。

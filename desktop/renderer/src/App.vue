@@ -22,8 +22,8 @@ onMounted(() => {
       <ModelPanel v-if="state.modelPanelVisible" />
     </Transition>
     <div class="main-row">
-      <Sidebar v-if="state.sidebarVisible" />
-      <div class="chat-col">
+      <Sidebar v-if="state.sidebarVisible && !state.toolbarFullscreen" />
+      <div v-show="!state.toolbarFullscreen" class="chat-col">
         <ChatHeader />
         <!-- 滚动容器撑满对话列:滚动条贴列右缘,内容限宽下沉到 ChatLog 内部 -->
         <div class="chat-body">
@@ -34,7 +34,8 @@ onMounted(() => {
           <Composer />
         </div>
       </div>
-      <ToolSidebar v-if="state.toolbarVisible" />
+      <!-- 常驻挂载:折叠时只隐藏,保留标签页与内嵌网页状态;全屏时占满主区域 -->
+      <ToolSidebar v-show="state.toolbarVisible" :fullscreen="state.toolbarFullscreen" />
     </div>
     <CredentialsDialog v-if="state.credentialsDialogVisible" />
   </div>

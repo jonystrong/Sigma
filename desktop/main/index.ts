@@ -27,6 +27,8 @@ async function createWindow(): Promise<void> {
       preload: join(import.meta.dirname, '../preload/index.mjs'),
       sandbox: false,
       contextIsolation: true,
+      // 右侧工具栏的内嵌网页预览使用 <webview>
+      webviewTag: true,
     },
   })
 
@@ -41,6 +43,19 @@ async function createWindow(): Promise<void> {
   win.webContents.on('will-navigate', (event, url) => {
     if (/^https?:\/\//i.test(url))
       event.preventDefault()
+  })
+
+  // 内嵌预览里的新窗口交给系统浏览器,并阻止预览页跳到非网页协议
+  win.webContents.on('did-attach-webview', (_event, webContents) => {
+    webContents.setWindowOpenHandler(({ url }) => {
+      if (/^https?:\/\//i.test(url))
+        void shell.openExternal(url)
+      return { action: 'deny' }
+    })
+    webContents.on('will-navigate', (event, url) => {
+      if (!/^(?:https?|file):\/\//i.test(url))
+        event.preventDefault()
+    })
   })
 
   // 自定义标题栏的窗口控制:minimize / toggle-maximize / close

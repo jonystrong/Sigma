@@ -1,0 +1,44 @@
+import type { FileChange } from '../core/types'
+import type { FileChangeRecord } from './types'
+
+/**
+ * 变更记录以单个文件为最小粒度:同一会话同一路径只保留一条。
+ * id 由 sessionId + path 决定,引擎持久层与渲染层实时事件共用这套公式,
+ * 保证 diff 标签和工具结果能稳定对应到同一条文件记录。
+ */
+function fileChangeId(sessionId: string, path: string): string {
+  return `${sessionId}-file-${encodeURIComponent(path)}`
+}
+
+/**
+ * 合并同文件变更:保留第一次的 before 作为累计 diff 起点,
+ * after / toolUseId / at 取最新,新建文件被后续修改仍标记为新建。
+ */
+export function mergeFileChange(
+  records: FileChangeRecord[],
+  sessionId: string,
+  toolUseId: string,
+  change: FileChange,
+  at: number,
+): FileChangeRecord {
+  const index = records.findIndex(item => item.path === change.path)
+  const previous = index >= 0
+    ? records[index]!
+    : undefined
+  const next: FileChangeRecord = {
+    id: fileChangeId(sessionId, change.path),
+    sessionId,
+    toolUseId,
+    at,
+    path: change.path,
+    before: previous?.before ?? change.before,
+    after: change.after,
+    status: previous?.status === 'created' && change.status === 'modified'
+      ? 'created'
+      : change.status,
+  }
+  if (index >= 0)
+    records.splice(index, 1)
+  records.unshift(next)
+  return next
+}

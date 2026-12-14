@@ -2,7 +2,8 @@
 import type { ChatEntry, EngineTurn } from '../sigma'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { splitStableMarkdown } from '../markdown'
-import { credBanner, forkFromTurn, rewindTurn, searchMatches, state } from '../store'
+import { credBanner, forkFromTurn, openToolbarChange, rewindTurn, searchMatches, state } from '../store'
+import { diffStats } from '../toolbar-utils'
 import MarkdownBlock from './MarkdownBlock.vue'
 
 /** 流式安全边界:完整段落走 markdown,尾部半截保持纯文本 */
@@ -308,6 +309,21 @@ watch(() => state.searchQuery, () => {
 function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
   return e.kind === 'tool'
 }
+
+/** 工具结果关联的文件变更;对话内直接显示增删行数并跳转到工具栏 diff */
+function changeOf(changeId?: string) {
+  return changeId
+    ? state.fileChanges.find(item => item.id === changeId)
+    : undefined
+}
+
+function showChange(changeId: string): void {
+  openToolbarChange(changeId)
+}
+
+function basenameOf(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path
+}
 </script>
 
 <template>
@@ -358,6 +374,17 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
               </div>
               <div v-else-if="e.kind === 'toolResult'" class="entry tool-result" :class="e.ok ? 'ok' : 'fail'">
                 {{ e.ok ? '  ✓' : '  ✗' }} {{ e.name }} · {{ e.duration }}<span v-if="e.preview"> · {{ e.preview }}</span>
+                <button
+                  v-if="changeOf(e.changeId)"
+                  class="change-badge"
+                  :title="`查看 ${changeOf(e.changeId)!.path} 的逐行 diff`"
+                  @click="showChange(e.changeId!)"
+                >
+                  {{ changeOf(e.changeId)!.status === 'created' ? '新建' : '已修改' }}
+                  {{ basenameOf(changeOf(e.changeId)!.path) }}
+                  <span class="change-add">+{{ diffStats(changeOf(e.changeId)!).added }}</span>
+                  <span class="change-del">-{{ diffStats(changeOf(e.changeId)!).removed }}</span>
+                </button>
               </div>
               <div v-else-if="e.kind === 'summary'" class="entry summary">
                 ── {{ e.text }} ──
@@ -576,6 +603,35 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
 
 .tool-result.fail {
   color: var(--danger);
+}
+
+.change-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: 8px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  vertical-align: middle;
+}
+
+.change-badge:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.change-add {
+  color: #3fb950;
+}
+
+.change-del {
+  color: #f85149;
 }
 
 .summary {

@@ -109,6 +109,248 @@ describe('agentEngine', () => {
     expect(events.some(e => e.type === 'turn-end')).toBe(true)
   })
 
+  it('emits file-change events from tool metadata', async () => {
+    const writer = defineTool({
+      name: 'writer',
+      description: 'fake writer with change meta',
+      schema: z.object({
+        path: z.string(),
+      }),
+      requiredPermission: 'workspaceWrite',
+      async execute(input) {
+        return {
+          output: 'ok',
+          meta: {
+            change: {
+              path: input.path,
+              before: 'old\n',
+              after: 'new\n',
+              status: 'modified',
+            },
+          },
+        }
+      },
+    })
+    const { engine, events } = await makeEngine([
+      {
+        toolUse: {
+          id: 'fc1',
+          name: 'writer',
+          input: { path: 'a.txt' },
+        },
+      },
+      { text: 'done' },
+    ], [writer])
+
+    await engine.sendMessage('写文件')
+
+    expect(events.find(e => e.type === 'file-change')).toMatchObject({
+      type: 'file-change',
+      toolUseId: 'fc1',
+      change: {
+        path: 'a.txt',
+        before: 'old\n',
+        after: 'new\n',
+        status: 'modified',
+      },
+    })
+  })
+
+  it('aggregates repeated edits of the same file into one change record', async () => {
+    const writer = defineTool({
+      name: 'writer',
+      description: 'fake writer with change meta',
+      schema: z.object({
+        path: z.string(),
+        before: z.string(),
+        after: z.string(),
+      }),
+      requiredPermission: 'workspaceWrite',
+      async execute(input) {
+        return {
+          output: 'ok',
+          meta: {
+            change: {
+              path: input.path,
+              before: input.before,
+              after: input.after,
+              status: 'modified',
+            },
+          },
+        }
+      },
+    })
+    const { engine } = await makeEngine([
+      {
+        toolUse: {
+          id: 'edit-1',
+          name: 'writer',
+          input: { path: 'a.txt', before: 'v0\n', after: 'v1\n' },
+        },
+      },
+      {
+        toolUse: {
+          id: 'edit-2',
+          name: 'writer',
+          input: { path: 'a.txt', before: 'v1\n', after: 'v2\n' },
+        },
+      },
+      { text: 'done' },
+    ], [writer])
+
+    await engine.sendMessage('连续编辑同一文件')
+    const sessionId = engine.snapshot().sessionId
+    await vi.waitFor(async () => {
+      expect(await engine.listFileChanges(sessionId)).toHaveLength(1)
+    })
+
+    const records = await engine.listFileChanges(sessionId)
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      path: 'a.txt',
+      before: 'v0\n',
+      after: 'v2\n',
+      toolUseId: 'edit-2',
+      status: 'modified',
+    })
+  })
+
+  it('keeps change records isolated between conversations', async () => {
+    const writer = defineTool({
+      name: 'writer',
+      description: 'fake writer with change meta',
+      schema: z.object({
+        path: z.string(),
+      }),
+      requiredPermission: 'workspaceWrite',
+      async execute(input) {
+        return {
+          output: 'ok',
+          meta: {
+            change: {
+              path: input.path,
+              before: '',
+              after: 'new\n',
+              status: 'created',
+            },
+          },
+        }
+      },
+    })
+    const { engine } = await makeEngine([
+      {
+        toolUse: {
+          id: 'a-1',
+          name: 'writer',
+          input: { path: 'a.txt' },
+        },
+      },
+      { text: 'done' },
+      {
+        toolUse: {
+          id: 'b-1',
+          name: 'writer',
+          input: { path: 'b.txt' },
+        },
+      },
+      { text: 'done' },
+    ], [writer])
+
+    await engine.sendMessage('会话A写文件')
+    const sessionA = engine.snapshot().sessionId
+    await vi.waitFor(async () => {
+      expect(await engine.listFileChanges(sessionA)).toHaveLength(1)
+    })
+
+    await engine.newSession()
+    const sessionB = engine.snapshot().sessionId
+    expect(sessionB).not.toBe(sessionA)
+    await engine.sendMessage('会话B写文件')
+    await vi.waitFor(async () => {
+      expect(await engine.listFileChanges(sessionB)).toHaveLength(1)
+    })
+
+    expect((await engine.listFileChanges(sessionA)).map(item => item.path)).toEqual(['a.txt'])
+    expect((await engine.listFileChanges(sessionB)).map(item => item.path)).toEqual(['b.txt'])
+  })
+
+  it('persists file changes per session and survives an engine restart', async () => {
+    const writer = defineTool({
+      name: 'writer',
+      description: 'fake writer with change meta',
+      schema: z.object({
+        path: z.string(),
+      }),
+      requiredPermission: 'workspaceWrite',
+      async execute(input) {
+        return {
+          output: 'ok',
+          meta: {
+            change: {
+              path: input.path,
+              before: 'old\n',
+              after: 'new\n',
+              status: 'modified',
+            },
+          },
+        }
+      },
+    })
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-changes-'))
+    const mk = async (): Promise<ReturnType<typeof createAgentEngine>> => createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([
+        {
+          toolUse: {
+            id: 'fc1',
+            name: 'writer',
+            input: { path: 'a.txt' },
+          },
+        },
+        { text: 'done' },
+      ]),
+      toolSpecs: [writer],
+      deferredToolSpecs: [],
+    })
+
+    const first = await mk()
+    await first.sendMessage('写文件')
+    const sessionId = first.snapshot().sessionId
+
+    const records = await first.listFileChanges(sessionId)
+    expect(records).toHaveLength(1)
+    expect(records[0]).toMatchObject({
+      sessionId,
+      toolUseId: 'fc1',
+      path: 'a.txt',
+      before: 'old\n',
+      after: 'new\n',
+      status: 'modified',
+    })
+    expect(records[0]!.id).toBe(`${sessionId}-file-${encodeURIComponent('a.txt')}`)
+
+    // 新引擎实例(模拟重启)仍能按会话读到同一批记录
+    const second = await mk()
+    const restored = await second.listFileChanges(sessionId)
+    expect(restored).toHaveLength(1)
+    expect(restored[0]!.id).toBe(records[0]!.id)
+
+    // 清空后不再返回记录
+    await second.clearFileChanges(sessionId)
+    expect(await second.listFileChanges(sessionId)).toHaveLength(0)
+
+    // 删除会话同样清掉其变更记录
+    const third = await mk()
+    await third.sendMessage('再写一次')
+    const otherId = third.snapshot().sessionId
+    expect(await third.listFileChanges(otherId)).toHaveLength(1)
+    await third.removeSession(otherId)
+    expect(await third.listFileChanges(otherId)).toHaveLength(0)
+  })
+
   it('routes dangerous tools through permission-request and honors denial', async () => {
     const { engine, events } = await makeEngine(
       [

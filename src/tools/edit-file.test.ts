@@ -20,6 +20,12 @@ describe('editFileTool', () => {
     expect(result.isError).toBeFalsy()
     expect(await readFile(join(ctx.cwd, 'f.txt'), 'utf8')).toBe('alpha\nBETA\n')
     expect(JSON.parse(result.output)).toMatchObject({ ok: true, replacements: 1 })
+    expect(result.meta?.change).toMatchObject({
+      path: join(ctx.cwd, 'f.txt'),
+      before: 'alpha\nbeta\n',
+      after: 'alpha\nBETA\n',
+      status: 'modified',
+    })
   })
 
   it('rejects ambiguous matches unless replaceAll', async () => {

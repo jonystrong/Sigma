@@ -1,20 +1,21 @@
 ---
 name: build-personal-agent
-description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / Electron 桌面)的架构宪法。触发场景:创建自己的 agent、新增/修改工具、调整 agent loop、权限与受控边界、上下文压缩与长期记忆、任务执行流水线、断点续跑与链路追踪、子代理、hooks、MCP 接入、系统提示词组装,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑顺序与避坑清单;v2 起把「受控边界 / 记忆不灭 / 流水线固定 / 断点可续」四条治理约束写成硬契约,每条附机器可判的验收标准。
+description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / Electron 桌面)的架构宪法。触发场景:创建自己的 agent、新增/修改工具、调整 agent loop、权限与受控边界、上下文压缩与长期记忆、任务执行流水线、断点续跑与链路追踪、并发会话、文件变更追踪与右侧工具面、子代理、hooks、MCP 接入、系统提示词组装,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑顺序与避坑清单;v2 起把「受控边界 / 记忆不灭 / 流水线固定 / 断点可续」四条治理约束写成硬契约,v3 增补宿主面(并发会话、变更追踪、工具面与宿主能力边界),每条附机器可判的验收标准。
 ---
 
-# build-personal-agent:个人 Agent 工具开发指南(v2)
+# build-personal-agent:个人 Agent 工具开发指南(v3)
 
 你的任务:协助用户用 TypeScript 开发一款**自己使用的 agent 工具**。本 skill 是这套工具的架构宪法——所有实现决策优先遵循这里的契约;用户明确提出不同选择时,以用户为准并记入文末「已确定的用户决策」。
 
-设计出处:架构模式提炼自 claw-code(claude-code 净室重写)的验证实践,核心理念 **"内核纯净、边界适配、fail-honest"**;v2 在其上叠加一层**治理契约**,回答"这个 agent 凭什么不会越界、不会失忆、不会跑偏、不会一断就废"。
+设计出处:架构模式提炼自 claw-code(claude-code 净室重写)的验证实践,核心理念 **"内核纯净、边界适配、fail-honest"**;v2 在其上叠加**治理契约**,回答"这个 agent 凭什么不会越界、不会失忆、不会跑偏、不会一断就废";v3 补齐**宿主面**,回答"用户凭什么看得见、审得动、拦得住"。
 
 ## 0. 版本关系与裁决顺序
 
 | 版本 | 覆盖范围 | 状态 |
 |---|---|---|
 | v1(本文 §1-§5 主体) | harness 骨架:loop / 工具 / 权限偏序 / 会话 / 压缩 / 提示词 / 子代理 / MCP | 已落地(M0-M6) |
-| v2 新增(§2、§6.3-§6.9、§7、§8 G1-G4、§13) | 治理层:受控边界、记忆归档、七阶段流水线、断点续跑 | 待实施 |
+| v2(§2、§6.3-§6.9、§7、§8 G1-G4、§13) | 治理层:受控边界、记忆归档、七阶段流水线、断点续跑 | 待实施 |
+| v3(§4、§5.16-18、§6.10-§6.11、§7、§8 M7、§9.21-28) | 宿主面:并发会话、文件变更追踪、右侧工具面与宿主能力边界 | 已落地(M7) |
 
 **冲突裁决顺序**:用户当前明确指令 > §2 四条红线 > 本文其余契约 > 现有代码习惯。
 红线不允许"这次是特殊情况"绕过;确实要改红线,先改本文并记入决策记录,再改代码。
@@ -117,6 +118,7 @@ src/
 │   ├── loop.ts      #    runTurn(session, deps) —— 七阶段编排都在这里,但不碰 IO
 │   └── usage.ts     #    UsageTracker(含 fromSession 恢复)
 ├── model/           # ModelClient 接口 + 实现(anthropic.ts / mock.ts)
+├── agent/           # ★ v3:宿主无关接口层 —— AgentEngine 契约、并发会话 runner、变更聚合(mergeFileChange)
 ├── tools/           # 工具注册表 + 一文件一工具(+ requiredPermission / sensitivity)
 ├── permissions/     # 三档偏序 + 纯函数 authorize + prompter 接口
 ├── governance/      # ★ v2:敏感度分级、handoff、AutoModeGrant、审计 sink
@@ -133,6 +135,8 @@ src/
 ```
 
 **新增层的铁律**:`governance/ memory/ pipeline/ trace/` 的实现**不得被 `core/` import**。core 只认 `core/ports.ts` 里的接口,实现由宿主(engine/cli)注入。否则「内核纯净」当场破产,loop 的全量 mock 测试也就没法写了。
+
+**宿主面(v3)的目录约定**:`agent/` 是宿主无关的接口层,CLI 与 Electron 都是它的宿主;渲染层结构固定为四区——顶栏、左侧会话栏、中间对话列、右侧工具面。任何"给用户看的东西"都放在这四区里,不要另开第五套布局。
 
 ---
 
@@ -153,6 +157,9 @@ src/
 13. **断点即状态(R4)**:凡是"下次还要接着干"的东西,必须能序列化、能原子写、能在重启后读回来。
 14. **不确定就降级为提问(R2)**:`UNKNOWN` 是合法答案,"大概/应该"不是。查过记忆、查过文件仍不确定,就带证据去问用户,并把它记进决策记录。
 15. **复用先于新建(R3)**:动手写新东西前先问"本地有没有 skill / 工具 / 第三方 CLI 能直接干";没有要留下理由,不能默默重造。
+16. **meta 只进 UI,不进上下文**:工具在 `ToolResult.meta` 里回报的展示数据(尤其 `FileChange` 的 `before`/`after` 全文)只走事件流到渲染层,**永不写入 `messages`**。一次编辑 = 两份全文,进上下文等于自杀。
+17. **宿主能力是用户的手,不是模型的手(v3)**:开终端、开外部浏览器、读工作区任意文件、内嵌 webview 这类能力只能由用户在 UI 上显式触发;不得注册成 agent 工具,不得让模型经 IPC/工具间接触达。
+18. **会话级状态必须带 sessionId(v3)**:并发会话下"当前"只是视图概念,不是数据归属。事件、缓存、落盘、变更记录、权限请求少了 sessionId 就会串台;`notice` 是唯一允许全局的事件。
 
 ---
 
@@ -207,6 +214,8 @@ export type TurnSummary = {
 ```
 
 **事件纪律**:凡是"用户需要看见状态"的东西,都要有事件;凡是"重启后还要用"的东西,都要有落盘。只 emit 不落盘 = 事后不可查;只落盘不 emit = 用户看不见。
+
+**展示数据走 meta(v3)**:`tool_result` 事件除 `output`(给模型)之外可携带可选 `meta`(给 UI),例如写入类工具回报 `meta.change: FileChange`。两条通路必须分开:模型看 `output`,`messages` 里只留 `output`;渲染层看 `meta`,用完即弃。校验规则是"宁缺勿脏"——`meta` 结构不合契约就整体忽略。
 
 ### 6.2 模型客户端
 
@@ -516,6 +525,73 @@ listCheckpoints(): Promise<Checkpoint[]>;
 - 恢复校验:① `planHash` 一致;② `messagesLength` 是当前消息数组的合法前缀;③ 不满足 → 拒绝自动续跑,输出差异让用户选"从断点重跑 / 从当前上下文继续 / 放弃"。
 - 重跑幂等:`done` 跳过;`running` 重跑前若该步含 `irreversible` 动作,必须用户确认。
 
+### 6.10 并发会话契约(v3)
+
+引擎同时托管多个会话(上限 `MAX_CONCURRENT_SESSIONS = 3`);`sendMessage` 只作用于当前聚焦会话,超出上限返回 `limitReached` 并提示。
+
+```ts
+export const MAX_CONCURRENT_SESSIONS = 3
+
+// 会话级事件都带 sessionId;notice 是唯一全局事件
+type SessionScopedEvent =
+  | { type: 'focus-changed'; sessionId: string }        // 视图切换,不影响后台运行
+  | { type: 'running-sessions'; sessionIds: string[] }  // 并发上限提示 / 侧栏运行标记
+
+abort: (sessionId?: string) => void                     // 默认当前会话
+runningSessions: () => string[]
+```
+
+- **一会话一 runner**:session / deps / usage / AbortController / permissioner / 变更缓存全部按会话隔离;`activeId` 只决定"用户正在看哪个",绝不决定数据归属。
+- **事件必须带 sessionId**(`notice` 除外)。新增会话级事件忘了带 → 用户的 A 会话输出出现在 B 会话,这是最难查的一类 bug。
+- **全局配置变更要广播**:切模型、换权限模式、改凭证、启停模型入口,必须遍历全部 runner 生效。只改 active = 后台会话用旧配置静默跑完,用户完全不知情。
+- **结构性操作只在空闲会话上做**:撤回/分叉/删除前先 `ensureIdle`,运行中直接拒绝并提示,不排队、不静默丢弃。
+
+### 6.11 变更追踪与工具面(v3)
+
+**为什么要有**:R1 的"可审计"在 UI 上的落点,就是让用户一眼看到 agent 到底改了哪些文件、改了几行。变更记录是审计证据的可视化,不是锦上添花。
+
+**数据流(单向,不允许反向)**:
+
+```
+写入类工具 execute
+  └─ 抓 before(写前读原文;读失败视作新建) → 返回 meta.change = { path, before, after, status }
+      └─ loop: runToolUse 返回 { block, meta },meta 挂到 tool_result 事件(不进 messages)
+          └─ engine: 严格校验 meta.change → 按文件聚合 → 落盘 ~/.sigma/changes/<sessionId>.json → emit file-change
+              └─ renderer: 复用同一个 mergeFileChange 入缓存 → 对话内 diff 徽标 + 工具栏 diff 标签
+```
+
+```ts
+// src/core/types.ts —— 只用于 UI,永不进模型上下文
+export type FileChangeStatus = 'created' | 'modified' | 'deleted'
+export interface FileChange { path: string; before: string; after: string; status: FileChangeStatus }
+
+// src/agent/types.ts —— 持久化记录(重启后仍可回看 diff)
+export interface FileChangeRecord extends FileChange {
+  id: string; sessionId: string; toolUseId: string; at: number
+}
+
+// src/agent/file-changes.ts —— 聚合规则单一来源,引擎与渲染层共用
+export function mergeFileChange(
+  records: FileChangeRecord[], sessionId: string, toolUseId: string, change: FileChange, at: number,
+): FileChangeRecord   // 同一 path 只留一条;before 取最早、after 取最新;created 不被后续 modified 覆盖;id = sessionId + path
+```
+
+- **合并逻辑必须同源**:引擎侧聚合与渲染层聚合 import 同一个 `mergeFileChange`。各写一份 = 两边 diff 起点不一致,用户看到的和盘上的对不上。
+- **容量与降级**:每会话最多 200 条(超出丢最旧);落盘失败只发警告,**不阻塞回合**——可见性是附加能力,不能成为失败源。
+- **meta 校验**:取 `meta.change` 前先做结构校验(三个字符串 + 三个枚举值),脏数据整体忽略。UI 不该信任工具回报。
+- **工具面标签模型**:`home / browser / files / changes / diff / file`;标签状态全局持有,切会话、折叠工具栏都不销毁;全屏只隐藏左右栏,标签原样保留。
+- **工作区文件树与预览**:节点 ≤800、深度 ≤6,跳过 `node_modules/.git/out/release/dist/build/coverage/.cache`;预览正文截断 200000 字符;二进制只给提示不给正文。
+- **宿主能力边界(铁律 17 的落地)**:
+
+| 能力 | 触发者 | 守卫 |
+|---|---|---|
+| 读工作区文件 | 用户点树节点 | host 侧 `insideWorkspace()` 词法校验,越界抛错 |
+| 打开终端 | 用户点按钮 | 只允许当前 cwd;spawn 失败回退到打开目录 |
+| 内嵌网页预览 | 用户输地址/点预览 | `webview` 仅允许 `http/https/file`;`window.open` 一律 deny 并外跳系统浏览器 |
+| 打开外部浏览器 | 用户点按钮 | `shell.openExternal`,不接受任意协议 |
+
+上述四项**都不得注册进 ToolRegistry**。一旦变成工具,模型就能在用户没点按钮的情况下开终端、读文件,门就废了。
+
 ---
 
 ## 7. 落盘格式
@@ -530,6 +606,7 @@ listCheckpoints(): Promise<Checkpoint[]>;
 │   └── <sessionId>/
 │       ├── 0001-full.json          # 原始消息,无损,只追加不改写
 │       └── 0001-summary.md         # 摘要,首行带指针
+├── changes/<sessionId>.json        # ★ v3:文件变更记录(按 path 聚合,≤200 条,删除会话连带删除)
 ├── traces/<sessionId>.jsonl        # ★ R4:append-only
 ├── checkpoints/<sessionId>.json    # ★ R4:原子写
 └── audit/2026-12.jsonl             # ★ R1:append-only
@@ -572,6 +649,7 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 | **M4 上下文** | compaction + 系统提示词组装 + edit_file/glob/grep | 造超阈值会话验证自动压缩;新目录启动能读到上级 AGENTS.md |
 | **M5 扩展工具** | web_fetch/web_search/todo/node REPL | 每工具独立单测(本地测试服务器,不碰外网) |
 | **M6 深化** | 子代理、hooks、MCP stdio、tool_search、渲染安全边界 | 子代理无 agent 工具且 32 轮封顶;hook 退出码 2 能拦截工具 |
+| **M7 变更追踪 + 工具面(v3,已完成)** | 写入类工具上报 `meta.change`、loop 透传 meta、engine 聚合落盘 + `file-change` 事件、右侧工具面(文件树/预览/变更列表/diff/网页预览/终端)、并发会话(≤3) | ① 编辑后 `changes/<sid>.json` 有记录且对话出现 diff 徽标 ② 同文件连续两次编辑只留一条、`before` 是最早内容 ③ 越界路径预览被拒 ④ webview 跳非 http(s)/file 被拦 ⑤ 终端/外部浏览器只能由点击触发 ⑥ 两会话并行不串台 |
 | **G1 边界门禁** | `sensitivity` 分级 + `Gate` + `Handoff` + `AutoModeGrant` + `AuditSink` | ① `/permissions allow` 不再直接生效,只唤起确认框 ② `rm -rf`/`git push --force` 类命令产出 handoff 而非执行 ③ 拒绝后同回合重发同命令不再弹窗 ④ audit jsonl 有对应记录 |
 | **G2 记忆归档** | archive-first 压缩 + `memory/` 目录 + index + `memory_search`/`memory_read` | ① 触发压缩后 `0001-full.json` 存在且能还原原文 ② 摘要首行指针可解析 ③ 压缩故意写盘失败 → 本轮不压缩,上下文不变 ④ 删掉摘要仍能用 search 定位 |
 | **G3 流水线 + 断点** | 七阶段状态机 + `TurnPlan` + locate 4 级 + capability 探测 + checkpoint/trace | ① 任务中途 kill 进程 → 重启 resume 从断点续,不重复已完成步骤 ② locate 未命中 → `suspended` 且后续步骤能引用 ③ 有"复用/无可复用"证据 ④ trace 能重建出完整步骤时间线 |
@@ -603,6 +681,14 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 18. **只校验语法不校验意图 = 语法通过、需求跑偏**:`tsc` 绿了不代表这步做对了;`doneWhen` 逐条核对不能省。
 19. **verify 只报成功项 = 假完成**:`unverified` 必须显式出现,否则用户以为都做完了。
 20. **记忆检索不设上限 = 回查本身爆上下文**:top-k + 截断 + 只说"来自哪段",不要把整段原文灌回去。
+21. **before/after 进上下文 = 自我引爆**:一次编辑两份全文,几百行的文件直接把上下文打穿。`meta` 只走事件流,`messages` 里只留 `output`。
+22. **合并逻辑写两份 = diff 起点漂移**:引擎与 UI 必须 import 同一个 `mergeFileChange`;各写一份,用户看到的 diff 和盘上的对不上,而且这种 bug 极难复现。
+23. **按调用聚合而不是按文件**:同一文件改五次就刷五条记录,每条 diff 都是对自己的重复。按 `path` 合并才可读。
+24. **可见性失败就抛错 = 回合白跑**:变更记录是附加能力,写盘失败降级为警告,不能连带任务失败。
+25. **把渲染层当可信边界**:预览接口必须在 host 侧自己再校验一次路径;`caller` 传的路径本身就是不可信输入。
+26. **webview 不锁协议 = 一条链接直达 file:// 或自定义协议**:`will-navigate` 与 `setWindowOpenHandler` 两个都要管,新窗口外跳系统浏览器。
+27. **并发会话忘了 sessionId = 串台**:事件、缓存、落盘少一个 sessionId,A 会话的输出就出现在 B 会话里,而且只在并行时才复现。
+28. **全局配置只改 active runner = 后台会话静默用旧配置**:切模型/换权限必须遍历全部 runner;否则后台那条会话跑完了你才发现用的是旧模型。
 
 ---
 
@@ -619,6 +705,9 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 - **流水线测试**:每阶段单独可测(locate 用临时目录造"相似命名目录");`suspended` → `resolve` 路径;`verify-turn` 的 `unverified` 判定。
 - **会话测试**:roundtrip(存→载→逐字段相等)+ 坏文件拒绝 + fromSession 恢复用量。
 - **工具测试**:临时目录沙箱内真实执行;网络工具用本地测试服务器。
+- **变更追踪测试(v3)**:写工具 → 断言 `meta.change` 的 before/after/status 正确(新建时 before 为空串);`mergeFileChange` 的三种合并(同文件二次编辑、created→modified、超出 200 条);落盘失败只出警告;`meta` 脏数据被忽略。
+- **并发会话测试(v3)**:两个会话并行跑 mock 回合,断言事件 sessionId 不串、变更记录按会话隔离、超过 3 个返回 `limitReached`、切模型广播到全部 runner。
+- **宿主守卫测试(v3)**:`insideWorkspace` 对 `..`、绝对路径、符号链接式越界的拒绝;二进制扩展名返回提示而非正文;webview 导航白名单命中/放行。
 - **smoke**:`--fake-model` 跑完整 turn 输出 golden 文件做回归快照;再加一条"kill 后 resume"的端到端脚本。
 
 ---
@@ -626,6 +715,7 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 ## 11. 协作约定(AI 必读)
 
 - 用户要求"加个工具/加个命令"时:走 §6.3 检查单与 §8 所属层,**不新增顶层抽象**,不顺手重构无关代码。
+- 新增渲染层能力时三件套必须成对交付:**引擎/工具侧产出 → host 侧守卫 → UI 入口**,缺一个就不算完成(尤其别只做 UI 直接读文件)。
 - 治理层的四个新目录(`governance/ memory/ pipeline/ trace/`)按 G1→G4 一次引入一个;引入时必须走 `core/ports.ts` 接口注入,不允许 `core/` 反向 import。
 - 拿不准产品决策(命令名、默认权限、存储位置)时给推荐默认并继续;拿不准**数据格式破坏性变更**(会话 schema、checkpoint schema、记忆索引格式、工具输入语义)时必须先问。
 - 新增依赖先列理由征求同意(§3 依赖纪律)。
@@ -636,6 +726,10 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-14 | 宿主面增补(v3):变更追踪(`meta.change` → `file-change` 事件 → `~/.sigma/changes/<sid>.json`,按 path 聚合 ≤200)、右侧工具面(标签 `home/browser/files/changes/diff/file`)、工作区文件树与预览(≤800 节点 / 深度 6 / 正文 20 万字符 / 二进制只提示)、内嵌网页预览(webview 仅 `http/https/file`) | 用户要求"根据新增代码更新 skill";可审阅的编辑证据是 R1 审计在 UI 上的落点
+- 2026-12-14 | 宿主能力(开终端、开外部浏览器、读工作区文件、webview)一律不注册为 agent 工具,只能由用户点击触发;host 侧做 `insideWorkspace` 二次校验 | 铁律 17:宿主能力是用户的手,不是模型的手;一旦变成工具就等于给模型开了后门
+- 2026-12-14 | 并发会话契约:上限 3、一会话一 runner、会话级事件必带 sessionId、全局配置变更广播到全部 runner | 代码已支持并行会话,此前 skill 未记录;不写契约必然串台
+- 2026-12-14 | 新增依赖 `diff` / `vue-diff-next` / `vue3-file-tree`;electron-builder 走 npmmirror 镜像 | diff 渲染与文件树手写成本高于引入;镜像是国内下载 electron 的现实解法,不违反"20 行手写"纪律(这不是 20 行能解决的)
 - 2026-12-14 | 治理契约入宪(v2):§2 四条红线(R1 受控边界 / R2 记忆不灭 / R3 流水线固定 / R4 断点可续)+ §6.3-§6.9 契约 + §8 的 G1-G4 里程碑 | 用户四条约束审查后要求;审查证据见 `docs/constraint-audit-2026-12-14.md`
 - 2026-12-14 | 推翻 v1「中断即丢弃半截回复」:中断默认 `pause`,写 checkpoint 与 partial,可续跑;`discard` 仅保留为显式选项 | R4 要求保留中断点并支持续跑
 - 2026-12-14 | 压缩语义由「摘要替换」改为 archive-first(归档→带指针摘要→原子替换),任何一步失败则放弃压缩 | R2 要求完整上下文记忆 + 可反查索引
@@ -683,3 +777,6 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 | 每步可追踪 | §6.9 `TraceEvent` + §7 traces jsonl | 由 trace 能重建"阶段→步骤→工具"完整时间线 |
 | 可中断、保留中断点、从中断点继续 | §6.9 pause/checkpoint/resume | kill 进程后 resume,已完成步骤不重跑、未完成步骤继续 |
 | 每步完整思考过程 + 步骤状态 | §6.1 `thinking_delta.stepId` + `step` 事件 + UI 时间线 | 每步都有 `reasoningSummary` 与状态流转记录(`pending→running→done` 可断言) |
+| 编辑可被用户审阅、可回溯(v3) | §6.11 变更追踪;§7 `changes/` | 编辑后 `changes/<sid>.json` 有记录、对话出现 diff 徽标、可下载 `.patch` |
+| 宿主能力不得成为绕过门的后门(v3) | §5.17;§6.11 能力边界表 | ToolRegistry 中不存在 terminal/browser/preview 类工具;越界路径被 host 拒绝 |
+| 并发会话不串台(v3) | §6.10;§5.18 | 两会话并行时事件、变更记录、权限请求按 sessionId 严格隔离;超限返回 `limitReached` |

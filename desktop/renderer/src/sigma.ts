@@ -2,7 +2,7 @@
  * window.sigma 桥的镜像类型:与 desktop/preload/index.ts 保持一致。
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
-import type { EngineEvent, EngineSnapshot, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
+import type { EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
 import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
@@ -14,6 +14,8 @@ export type {
   EngineEvent,
   EngineSnapshot,
   EngineTurn,
+  FileChange,
+  FileChangeRecord,
   ModelListInfo,
   ModelProfile,
   ModelProfilesInfo,
@@ -43,6 +45,41 @@ export interface GroupMeta {
 
 export type GroupMetaMap = Record<string, GroupMeta>
 
+/** 工作区文件树节点(path 为绝对路径,供渲染层按路径打开预览) */
+export interface WorkspaceEntry {
+  name: string
+  path: string
+  kind: 'file' | 'directory'
+  size?: number
+  children?: WorkspaceEntry[]
+}
+
+export interface WorkspaceTree {
+  root: string
+  entries: WorkspaceEntry[]
+  /** 超过节点上限时截断,提示用户 */
+  truncated: boolean
+  ignored: string[]
+}
+
+/** 工作区文件预览结果;二进制文件只有提示没有正文 */
+export interface WorkspaceFileContent {
+  path: string
+  name: string
+  content: string
+  truncated: boolean
+  isBinary: boolean
+}
+
+/** 打开浏览器预览的结果:URL / 本地 index.html / 兜底打开目录 */
+interface PreviewOpenResult {
+  kind: 'url' | 'file' | 'folder'
+  target: string
+}
+
+/** 一次工具写入产生的变更记录:引擎按会话持久化,重启后仍可回看 */
+export type { FileChangeRecord }
+
 export interface SigmaBridge {
   snapshot: (sessionId?: string) => Promise<EngineSnapshot>
   send: (text: string) => Promise<SendMessageResult>
@@ -55,6 +92,8 @@ export interface SigmaBridge {
   rewindToTurn: (index: number) => Promise<void>
   forkFromTurn: (index: number) => Promise<void>
   searchSessions: (query: string) => Promise<SessionSearchHit[]>
+  listFileChanges: (sessionId?: string) => Promise<FileChangeRecord[]>
+  clearFileChanges: (sessionId?: string) => Promise<void>
   resumeSession: (id: string) => Promise<void>
   removeSession: (id: string) => Promise<void>
   listModelProfiles: () => Promise<ModelProfilesInfo>
@@ -79,6 +118,11 @@ export interface SigmaBridge {
   getGroupMeta: () => Promise<GroupMetaMap>
   setGroupMeta: (cwd: string, meta: GroupMeta | null) => Promise<GroupMetaMap>
   openPath: (path: string) => Promise<void>
+  listWorkspaceFiles: () => Promise<WorkspaceTree>
+  readWorkspaceFile: (path: string) => Promise<WorkspaceFileContent>
+  openWorkspaceTerminal: () => Promise<void>
+  openBrowserPreview: (url?: string) => Promise<PreviewOpenResult>
+  resolveBrowserPreview: (url?: string) => Promise<PreviewOpenResult>
   getModels: () => Promise<ModelListInfo>
   addModel: (id: string) => Promise<void>
   removeModel: (id: string) => Promise<void>
@@ -104,8 +148,8 @@ export type ChatEntry
   = | { kind: 'user', text: string, turn?: number }
     | { kind: 'assistant', text: string, turn?: number }
     | { kind: 'thinking', text: string, turn?: number }
-    | { kind: 'tool', name: string, inputPreview: string, turn?: number }
-    | { kind: 'toolResult', name: string, ok: boolean, duration: string, preview: string, turn?: number }
+    | { kind: 'tool', name: string, inputPreview: string, turn?: number, toolUseId?: string }
+    | { kind: 'toolResult', name: string, ok: boolean, duration: string, preview: string, turn?: number, toolUseId?: string, changeId?: string }
     | { kind: 'info', text: string }
     | { kind: 'error', text: string }
     | { kind: 'summary', text: string }

@@ -1,7 +1,7 @@
 // @env node
 import { Buffer } from 'node:buffer'
 import { randomBytes } from 'node:crypto'
-import { mkdir, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
 import { defineTool } from './registry'
@@ -34,6 +34,8 @@ export const writeFileTool = defineTool({
       }
     }
 
+    // 写入前抓原文,供工具栏生成逐行 diff;读失败按新建文件处理
+    const before = await readFile(target, 'utf8').catch(() => null)
     await mkdir(dirname(target), { recursive: true })
 
     const tmp = `${target}.${randomBytes(4).toString('hex')}.tmp`
@@ -46,7 +48,17 @@ export const writeFileTool = defineTool({
         path: target,
         bytes: Buffer.byteLength(input.content, 'utf8'),
       }),
-      meta: { path: target },
+      meta: {
+        path: target,
+        change: {
+          path: target,
+          before: before ?? '',
+          after: input.content,
+          status: before === null
+            ? 'created'
+            : 'modified',
+        },
+      },
     }
   },
 })

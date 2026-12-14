@@ -28,11 +28,14 @@
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "diff": "^9.0.0",
     "highlight.js": "^11.12.0",
     "ink": "^8.0.0",
     "markdown-it": "^15.0.3",
     "react": "^19.3.1",
     "vue": "^3.5.47",
+    "vue-diff-next": "^1.3.0",
+    "vue3-file-tree": "^0.1.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
@@ -54,6 +57,9 @@
   "build": {
     "appId": "com.sigma.desktop",
     "productName": "Sigma",
+    "electronDownload": {
+      "mirror": "https://npmmirror.com/mirrors/electron/"
+    },
     "directories": {
       "output": "release",
       "buildResources": "build"

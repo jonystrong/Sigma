@@ -1,10 +1,20 @@
 import type { GroupMeta, ModelProfile } from '../config/store'
-import type { AgentEvent, AgentMessage, TurnSummary } from '../core/types'
+import type { AgentEvent, AgentMessage, FileChange, TurnSummary } from '../core/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../session/store'
 import type { EngineTurn } from '../session/turns'
 
 export type { GroupMeta, ModelProfile } from '../config/store'
+export type { FileChange, FileChangeStatus } from '../core/types'
+
+/** 一条持久化的文件变更记录:按会话存盘,重启后仍可回看 diff */
+export interface FileChangeRecord extends FileChange {
+  id: string
+  sessionId: string
+  toolUseId: string
+  /** 事件时间戳(ms) */
+  at: number
+}
 
 export type { SessionSearchHit } from '../session/store'
 
@@ -28,6 +38,8 @@ export interface AgentEngineOptions {
   sessionsDir?: string
   configPath?: string
   credentialsPath?: string
+  /** 变更记录持久化目录(默认 sessionsDir 同级的 changes 目录) */
+  changesDir?: string
 }
 
 export interface EngineSnapshot {
@@ -60,6 +72,8 @@ export type EngineEvent
     | { type: 'turn-error', sessionId: string, message: string, auth?: boolean, aborted?: boolean }
     | { type: 'busy', sessionId: string, busy: boolean }
     | { type: 'permission-request', sessionId: string, requestId: string, request: PermissionRequest }
+    /** 写入类工具成功修改文件;渲染层据此显示变更状态与逐行 diff */
+    | { type: 'file-change', sessionId: string, toolUseId: string, change: import('../core/types').FileChange, at: number }
     | { type: 'notice', text: string, level: 'info' | 'warn' | 'error' }
     | { type: 'session-changed', sessionId: string, title?: string, messageCount: number, contextTokens: number }
     /** 当前查看的会话发生切换(渲染层据此切换显示视图,不影响后台会话运行) */
@@ -115,6 +129,10 @@ export interface AgentEngine {
   forkFromTurn: (index: number) => Promise<void>
   /** 跨会话全文检索(不区分大小写) */
   searchSessions: (query: string) => Promise<SessionSearchHit[]>
+  /** 指定会话(默认当前)的持久化变更记录,新的在前 */
+  listFileChanges: (sessionId?: string) => Promise<FileChangeRecord[]>
+  /** 清空指定会话(默认当前)的持久化变更记录 */
+  clearFileChanges: (sessionId?: string) => Promise<void>
   /** 模型管理 */
   getModels: () => ModelListInfo
   addModel: (id: string) => Promise<void>

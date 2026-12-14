@@ -1,7 +1,7 @@
 import type { CommandContext } from '../commands'
 import type { ModelProfile } from '../config/store'
 import type { TurnDeps } from '../core/loop'
-import type { TurnSummary } from '../core/types'
+import type { FileChange, TurnSummary } from '../core/types'
 import type { SigmaCredentials } from '../credentials/store'
 import type { ModelClient } from '../model/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
@@ -12,10 +12,11 @@ import type {
   AgentEngineOptions,
   EngineEvent,
   EngineSnapshot,
+  FileChangeRecord,
   ModelListInfo,
 } from './types'
 // @env node
-import { readFile, stat } from 'node:fs/promises'
+import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
@@ -46,9 +47,13 @@ import { createToolSearchTool } from '../tools/tool-search'
 import { webFetchTool } from '../tools/web-fetch'
 import { webSearchTool } from '../tools/web-search'
 import { writeFileTool } from '../tools/write-file'
+import { mergeFileChange } from './file-changes'
 import { MAX_CONCURRENT_SESSIONS } from './types'
 
 const CREDENTIALS_EXAMPLE_HINT = '{ "authToken": "<令牌>", "baseURL": "https://open.bigmodel.cn/api/anthropic" }'
+
+/** 每个会话最多保留的变更记录数(超出丢弃最旧的) */
+const MAX_FILE_CHANGES_PER_SESSION = 200
 
 const COMMAND_NAMES = COMMANDS.map(c => `/${c.name}${c.aliases?.length
   ? `(${c.aliases.map(a => `/${a}`).join(' ')})`
@@ -71,6 +76,24 @@ const DEFERRED_TOOLS: ToolSpec[] = [
   todoWriteTool,
   nodeReplTool,
 ] as ToolSpec[]
+
+/** 从工具 meta 中安全提取文件变更;字段不全时忽略,避免 UI 拿到脏数据 */
+function fileChangeFromMeta(meta?: Record<string, unknown>): FileChange | null {
+  const raw = meta?.change
+  if (!raw || typeof raw !== 'object')
+    return null
+  const change = raw as Partial<FileChange>
+  if (typeof change.path !== 'string' || typeof change.before !== 'string' || typeof change.after !== 'string')
+    return null
+  if (change.status !== 'created' && change.status !== 'modified' && change.status !== 'deleted')
+    return null
+  return {
+    path: change.path,
+    before: change.before,
+    after: change.after,
+    status: change.status,
+  }
+}
 
 /** 权限询问桥:引擎发出 permission-request 事件,宿主经 resolvePermission 回填 */
 class EnginePermissionPrompter {
@@ -127,6 +150,8 @@ interface SessionRunner {
 export async function createAgentEngine(options: AgentEngineOptions = {}): Promise<AgentEngine> {
   const sessionsDir = options.sessionsDir ?? join(homedir(), '.sigma', 'sessions')
   const configPath = options.configPath ?? join(homedir(), '.sigma', 'config.json')
+  /** 变更记录持久化目录:每个会话一个 JSON 文件(sessionsDir 的同级 changes) */
+  const changesDir = options.changesDir ?? resolve(sessionsDir, '..', 'changes')
 
   const { config, warning: configWarning } = await loadConfig(configPath)
   // 凭证位置可由用户在设置里改,存 config.json;旧配置没有该字段就走默认
@@ -158,6 +183,68 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     }
     for (const listener of listeners)
       listener(event)
+  }
+
+  /** 内存缓存:sessionId -> 变更记录(新的在前);磁盘文件为持久层 */
+  const changeLogs = new Map<string, FileChangeRecord[]>()
+
+  /** 变更记录读写串行链:避免并发装载/追加互相覆盖缓存 */
+  let changeLogChain: Promise<unknown> = Promise.resolve()
+  function queueChangeLog<T>(task: () => Promise<T>): Promise<T> {
+    const next = changeLogChain.then(task, task)
+    changeLogChain = next.then(() => undefined, () => undefined)
+    return next
+  }
+
+  const changeLogFileOf = (sessionId: string): string => join(changesDir, `${sessionId}.json`)
+
+  /** 从磁盘装载某会话的变更记录(缺失/损坏视为空;进程内缓存复用) */
+  async function loadChangeLog(sessionId: string): Promise<FileChangeRecord[]> {
+    const cached = changeLogs.get(sessionId)
+    if (cached)
+      return cached
+    let records: FileChangeRecord[] = []
+    try {
+      const parsed = JSON.parse(await readFile(changeLogFileOf(sessionId), 'utf8')) as unknown
+      if (Array.isArray(parsed)) {
+        records = parsed.filter((item): item is FileChangeRecord =>
+          item != null
+          && typeof item === 'object'
+          && typeof (item as FileChangeRecord).id === 'string'
+          && typeof (item as FileChangeRecord).path === 'string'
+          && typeof (item as FileChangeRecord).before === 'string'
+          && typeof (item as FileChangeRecord).after === 'string'
+          && typeof (item as FileChangeRecord).at === 'number',
+        )
+      }
+    }
+    catch {
+      // 文件不存在或损坏:按空列表处理,不阻塞事件流
+    }
+    changeLogs.set(sessionId, records)
+    return records
+  }
+
+  /** 写盘;失败只发警告,不抛错影响回合 */
+  async function writeChangeLog(sessionId: string, records: FileChangeRecord[]): Promise<void> {
+    try {
+      await mkdir(changesDir, { recursive: true })
+      await writeFile(changeLogFileOf(sessionId), JSON.stringify(records), 'utf8')
+    }
+    catch (err) {
+      emit({ type: 'notice', text: `[变更记录保存失败] ${err instanceof Error
+        ? err.message
+        : String(err)}`, level: 'warn' })
+    }
+  }
+
+  /** 记录一次文件变更:按文件聚合进缓存并落盘(新的在前,超出上限丢最旧) */
+  async function appendFileChange(sessionId: string, toolUseId: string, change: FileChange, at: number): Promise<void> {
+    const records = await loadChangeLog(sessionId)
+    mergeFileChange(records, sessionId, toolUseId, change, at)
+    if (records.length > MAX_FILE_CHANGES_PER_SESSION)
+      records.length = MAX_FILE_CHANGES_PER_SESSION
+    await writeChangeLog(sessionId, records)
   }
 
   const getActiveProfile = (): ModelProfile | undefined =>
@@ -269,6 +356,21 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         },
       },
       onEvent: (event) => {
+        if (event.type === 'tool_result' && !event.isError) {
+          const change = fileChangeFromMeta(event.meta)
+          if (change) {
+            const at = Date.now()
+            // 先落盘再发事件;失败内部已转警告,不阻塞
+            void queueChangeLog(() => appendFileChange(session.id, event.toolUseId, change, at))
+            emit({
+              type: 'file-change',
+              sessionId: session.id,
+              toolUseId: event.toolUseId,
+              change,
+              at,
+            })
+          }
+        }
         emit({ type: 'agent-event', sessionId: session.id, event })
       },
       autoCompact: {
@@ -627,6 +729,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         victim.permissioner.cancelAll()
       }
       runners.delete(id)
+      // 变更记录随会话一并清除,避免残留已删会话的 diff
+      changeLogs.delete(id)
+      await rm(changeLogFileOf(id), { force: true }).catch(() => {})
       const wasActive = id === activeId
       if (wasActive) {
         const runner = makeRunner(createSession(currentCwd))
@@ -681,6 +786,15 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       emit({ type: 'notice', text: `已从第 ${index} 轮创建分支会话 ${fork.id.slice(0, 8)}(对话内容与上下文记忆已保留)`, level: 'info' })
     },
     searchSessions: query => searchSessions(query, sessionsDir),
+    listFileChanges: (sessionId?) =>
+      queueChangeLog(async () => [
+        ...(await loadChangeLog(sessionId ?? activeId)),
+      ]),
+    clearFileChanges: (sessionId?) => queueChangeLog(async () => {
+      const id = sessionId ?? activeId
+      changeLogs.delete(id)
+      await rm(changeLogFileOf(id), { force: true }).catch(() => {})
+    }),
     getModels(): ModelListInfo {
       return {
         current: depsOfActive()?.modelId ?? model,

@@ -70,7 +70,7 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
 
     for (const use of toolUses) {
       const startedAt = Date.now()
-      const result = await runToolUse(use, deps)
+      const { block: result, meta } = await runToolUse(use, deps)
       deps.onEvent?.({
         type: 'tool_result',
         toolUseId: use.id,
@@ -78,6 +78,9 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
         isError: result.isError,
         durationMs: Date.now() - startedAt,
         preview: result.output.slice(0, 120),
+        ...(meta
+          ? { meta }
+          : {}),
       })
       session.messages.push({
         role: 'user',
@@ -187,15 +190,21 @@ async function buildAssistantMessage(
 async function runToolUse(
   use: Extract<ContentBlock, { type: 'tool_use' }>,
   deps: TurnDeps,
-): Promise<Extract<ContentBlock, { type: 'tool_result' }>> {
+): Promise<{ block: Extract<ContentBlock, { type: 'tool_result' }>, meta?: Record<string, unknown> }> {
   const decision = await authorize(deps.permissions, use.name, summarizeInput(use.input), deps.prompter)
-  if (!decision.allowed)
-    return errorResult(use.id, { error: 'permission_denied', tool: use.name, reason: decision.reason })
+  if (!decision.allowed) {
+    return {
+      block: errorResult(use.id, { error: 'permission_denied', tool: use.name, reason: decision.reason }),
+    }
+  }
 
   if (deps.hooks) {
     const pre = await deps.hooks.runPre(use.name, use.input)
-    if (pre.action === 'deny')
-      return errorResult(use.id, { error: 'hook_denied', tool: use.name, reason: pre.reason })
+    if (pre.action === 'deny') {
+      return {
+        block: errorResult(use.id, { error: 'hook_denied', tool: use.name, reason: pre.reason }),
+      }
+    }
   }
 
   let result = await deps.tools.execute(use.name, JSON.stringify(use.input), deps.context)
@@ -209,10 +218,15 @@ async function runToolUse(
   }
 
   return {
-    type: 'tool_result',
-    toolUseId: use.id,
-    output: result.output,
-    isError: result.isError ?? false,
+    block: {
+      type: 'tool_result',
+      toolUseId: use.id,
+      output: result.output,
+      isError: result.isError ?? false,
+    },
+    ...(result.meta
+      ? { meta: result.meta }
+      : {}),
   }
 }
 

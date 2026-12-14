@@ -66,7 +66,16 @@ export const editFileTool = defineTool({
     const replacements = input.replaceAll ? occurrences : 1
     return {
       output: JSON.stringify({ ok: true, path: target, replacements }),
-      meta: { path: target, replacements },
+      meta: {
+        path: target,
+        replacements,
+        change: {
+          path: target,
+          before: content,
+          after: updated,
+          status: 'modified',
+        },
+      },
     }
   },
 })
