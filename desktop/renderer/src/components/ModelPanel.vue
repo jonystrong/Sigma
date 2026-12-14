@@ -2,6 +2,7 @@
 import type { ModelProfile, ModelProfilesInfo } from '../sigma'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { activateProfile, fetchModels, loadProfiles, removeProfile, saveProfile, state } from '../store'
+import SelectMenu from './SelectMenu.vue'
 
 interface AliasRow { display: string, actual: string }
 
@@ -139,6 +140,11 @@ function addModelLocal(): void {
   newModelInput.value = ''
 }
 
+/** 映射行从下拉选中实际模型 id 时,显示名同步填充为同一个值 */
+function onAliasChoose(row: AliasRow, value: string): void {
+  row.display = value
+}
+
 async function fetchModelList(): Promise<void> {
   if (fetching.value)
     return
@@ -175,8 +181,8 @@ async function fetchModelList(): Promise<void> {
   }
 }
 
-/** 校验并保存当前表单;成功后保持编辑态。返回是否成功 */
-async function saveCurrent(): Promise<boolean> {
+/** 校验并保存当前表单;成功后保持编辑态。返回保存的档案(失败为 null) */
+async function saveCurrent(): Promise<ModelProfile | null> {
   const name = draft.value.name.trim()
   const apiKey = draft.value.apiKey.trim()
   const baseURL = draft.value.baseURL.trim()
@@ -184,7 +190,7 @@ async function saveCurrent(): Promise<boolean> {
   keyErr.value = apiKey ? '' : '必填'
   urlErr.value = baseURL ? '' : '必填'
   if (!name || !apiKey || !baseURL)
-    return false
+    return null
   const aliases: Record<string, string> = {}
   for (const row of draft.value.aliasRows) {
     const d = row.display.trim()
@@ -211,23 +217,30 @@ async function saveCurrent(): Promise<boolean> {
       ? { fallbackModel: draft.value.fallbackModel }
       : {}),
   }
-  const ok = await saveProfile(profile)
-  if (!ok)
-    return false
+  // 先锁定选中态再刷新档案列表,避免 state.profiles 变化时 watch 把草稿重置成别的入口
+  const prevId = draft.value.id
+  const prevSelected = selectedId.value
   draft.value.id = profile.id
   selectedId.value = profile.id
-  return true
+  const ok = await saveProfile(profile)
+  if (!ok) {
+    draft.value.id = prevId
+    selectedId.value = prevSelected
+    return null
+  }
+  return profile
 }
 
 async function save(): Promise<void> {
   await saveCurrent()
 }
 
-/** 启用:先保存表单,再以兜底模型(或首个模型)激活该入口 */
+/** 启用:先保存表单,再以该入口的模型激活;直接用保存返回的档案,不受 watch 重置草稿影响 */
 async function activateCurrent(): Promise<void> {
-  if (!await saveCurrent())
+  const profile = await saveCurrent()
+  if (!profile)
     return
-  await activateProfile(draft.value.id, draft.value.fallbackModel || draft.value.models[0])
+  await activateProfile(profile.id, profile.fallbackModel || profile.models[0])
 }
 
 function armDelete(): void {
@@ -268,6 +281,13 @@ function close(): void {
     <div class="backdrop" @click="close" />
     <aside class="panel">
       <div class="head">
+        <span class="head-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16">
+            <path d="M2.5 5.25h4.1M10.2 5.25h3.3M2.5 10.75h3.3M9.4 10.75h4.1" />
+            <circle cx="8.4" cy="5.25" r="1.6" />
+            <circle cx="7.6" cy="10.75" r="1.6" />
+          </svg>
+        </span>
         <div class="head-text">
           <span class="title">模型入口配置</span>
           <span class="subtitle">
@@ -277,8 +297,10 @@ function close(): void {
           </span>
         </div>
         <span class="spacer" />
-        <button class="mini close" title="关闭" @click="close">
-          ✕
+        <button class="close" title="关闭" @click="close">
+          <svg viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </svg>
         </button>
       </div>
       <div class="body">
@@ -304,6 +326,9 @@ function close(): void {
           </ul>
         </div>
         <div class="editor">
+          <div class="section">
+            <span class="section-title">基本信息</span>
+          </div>
           <label class="field">
             <span class="flabel">名称 <em v-if="nameErr" class="err">{{ nameErr }}</em></span>
             <input v-model="draft.name" placeholder="入口名称">
@@ -325,6 +350,9 @@ function close(): void {
               >打开</a>
             </div>
           </div>
+          <div class="section">
+            <span class="section-title">连接配置</span>
+          </div>
           <div class="field">
             <span class="flabel">API Key <em v-if="keyErr" class="err">{{ keyErr }}</em></span>
             <div class="h-row">
@@ -343,6 +371,9 @@ function close(): void {
             <span class="flabel">请求地址 <em v-if="urlErr" class="err">{{ urlErr }}</em></span>
             <input v-model="draft.baseURL" placeholder="https://open.bigmodel.cn/api/anthropic">
           </label>
+          <div class="section">
+            <span class="section-title">模型与映射</span>
+          </div>
           <div class="field">
             <span class="flabel">
               模型列表
@@ -373,38 +404,40 @@ function close(): void {
             <div v-for="(row, i) in draft.aliasRows" :key="i" class="h-row">
               <input v-model="row.display" placeholder="显示名">
               <span class="arrow">→</span>
-              <input v-model="row.actual" list="mp-model-options" placeholder="实际模型 id">
+              <SelectMenu
+                v-model="row.actual"
+                :options="draft.models"
+                editable
+                placeholder="实际模型 id"
+                @choose="onAliasChoose(row, $event)"
+              />
               <button class="mini" title="移除映射" @click="draft.aliasRows.splice(i, 1)">
                 ✕
               </button>
             </div>
-            <datalist id="mp-model-options">
-              <option v-for="m in draft.models" :key="m" :value="m" />
-            </datalist>
             <div>
               <button class="mini" @click="draft.aliasRows.push({ display: '', actual: '' })">
                 添加映射
               </button>
             </div>
           </div>
-          <label class="field">
+          <div class="field">
             <span class="flabel">默认兜底模型</span>
-            <select v-model="draft.fallbackModel" class="select">
-              <option value="">
-                不设置
-              </option>
-              <option v-for="m in draft.models" :key="m" :value="m">
-                {{ m }}
-              </option>
-            </select>
-          </label>
+            <SelectMenu v-model="draft.fallbackModel" :options="draft.models" empty-label="不设置" />
+          </div>
         </div>
       </div>
       <div class="foot">
         <button class="primary" @click="save">
+          <svg class="btn-ico" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M3 2.5h8L13 4.5v9H3zM5.5 2.5v4h5v-4M5.5 13.5v-4h5v4" />
+          </svg>
           保存
         </button>
         <button class="outline" @click="activateCurrent">
+          <svg class="btn-ico" viewBox="0 0 16 16" aria-hidden="true">
+            <path d="M8 2.5v7M5 6.5 8 9.5l3-3M3 12.5h10" />
+          </svg>
           启用
         </button>
         <button @click="state.credentialsDialogVisible = true">
@@ -433,6 +466,7 @@ function close(): void {
   inset: 0;
   z-index: 40;
   background: var(--overlay);
+  backdrop-filter: blur(2px);
 }
 
 .panel {
@@ -441,22 +475,45 @@ function close(): void {
   right: 0;
   bottom: 0;
   z-index: 41;
-  width: 520px;
+  width: 620px;
   max-width: 100vw;
   display: flex;
   flex-direction: column;
   background: var(--panel);
   border-left: 1px solid var(--border);
-  box-shadow: -12px 0 32px var(--shadow-color);
+  border-radius: 12px 0 0 12px;
+  overflow: hidden;
+  box-shadow: -16px 0 48px var(--shadow-color);
 }
 
 .head {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 16px;
+  padding: 14px 16px;
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+}
+
+.head-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.head-icon svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
 }
 
 .head-text {
@@ -489,14 +546,31 @@ function close(): void {
 }
 
 .close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
   border-color: transparent;
   background: transparent;
   color: var(--dim);
+  border-radius: 6px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.close svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
 }
 
 .close:hover {
   color: var(--text);
-  border-color: var(--border);
+  background: var(--border);
 }
 
 /* 两栏各自滚动:左侧入口列表不会跟着右侧表单一起跑 */
@@ -599,6 +673,32 @@ function close(): void {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* 分组标签:细线 + 小标题,把长表单切成有节奏的几段 */
+.section {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.section::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.section-title {
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
+.section:first-child {
+  margin-top: 0;
 }
 
 .field {
@@ -713,30 +813,6 @@ function close(): void {
   font-size: 12px;
 }
 
-/* 下拉框:去掉系统箭头,换成自绘小三角,悬停/聚焦有反馈 */
-.select {
-  appearance: none;
-  width: 100%;
-  padding: 0 28px 0 9px;
-  color: var(--text);
-  cursor: pointer;
-  background-color: var(--bg);
-  background-image: url("data:image/svg+xml;charset=utf-8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='none' stroke='%238a949e' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round' d='M4.5 6.5L8 10l3.5-3.5'/%3E%3C/svg%3E");
-  background-repeat: no-repeat;
-  background-position: right 8px center;
-  background-size: 12px;
-}
-
-.select:hover {
-  border-color: var(--accent);
-  background-color: var(--accent-soft);
-}
-
-.select option {
-  background: var(--panel);
-  color: var(--text);
-}
-
 /* 底部操作栏常驻,不随表单滚动,避免滚到底被裁掉 */
 .foot {
   display: flex;
@@ -749,22 +825,36 @@ function close(): void {
 }
 
 .foot button {
-  height: 28px;
-  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 13px;
   border-radius: 6px;
+  transition: background 0.12s ease, border-color 0.12s ease, filter 0.12s ease;
+}
+
+.btn-ico {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #04141b;
-  font-weight: 600;
+  color: var(--on-accent);
 }
 
 .primary:hover {
   background: var(--accent);
   border-color: var(--accent);
-  color: #04141b;
+  color: var(--on-accent);
   filter: brightness(1.08);
 }
 

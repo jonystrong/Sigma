@@ -2,10 +2,13 @@ import type { GroupMeta, ModelProfile } from '../config/store'
 import type { AgentEvent, AgentMessage, TurnSummary } from '../core/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../session/store'
+import type { EngineTurn } from '../session/turns'
 
 export type { GroupMeta, ModelProfile } from '../config/store'
 
 export type { SessionSearchHit } from '../session/store'
+
+export type { EngineTurn } from '../session/turns'
 
 /**
  * Agent 能力的框架无关接口层:
@@ -91,6 +94,12 @@ export interface AgentEngine {
   listSessions: () => Promise<SessionSummary[]>
   /** 当前会话的完整消息(渲染层用于恢复聊天记录) */
   history: () => AgentMessage[]
+  /** 当前会话的轮次列表(锚点大纲/撤回/分支的依据) */
+  listTurns: () => EngineTurn[]
+  /** 会话回滚:删除第 index 轮及其后的全部消息,上下文同步回退 */
+  rewindToTurn: (index: number) => Promise<void>
+  /** 从第 index 轮分叉:新建会话保留到该轮为止的全部消息(记忆),并切换过去 */
+  forkFromTurn: (index: number) => Promise<void>
   /** 跨会话全文检索(不区分大小写) */
   searchSessions: (query: string) => Promise<SessionSearchHit[]>
   /** 模型管理 */

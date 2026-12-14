@@ -30,6 +30,7 @@ import { AnthropicClient, DEFAULT_MAX_TOKENS, DEFAULT_MODEL } from '../model/ant
 import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { SYSTEM_PROMPT } from '../prompts/system'
 import { compressTitle, estimateTokens, listSessions, loadSessionFile, removeSessionById, saveSession, searchSessions } from '../session/store'
+import { computeTurns, findTurn } from '../session/turns'
 import { createSession } from '../session/types'
 import { createAgentTool } from '../subagent/agent-tool'
 import { bashTool } from '../tools/bash'
@@ -169,6 +170,18 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   const context: ToolContext = { cwd: currentCwd, env: {}, signal: undefined }
 
   let controller: AbortController | null = null
+
+  /**
+   * 中断进行中的回合。切换/删除当前会话时调用,避免旧 turn 继续往
+   * 已被替换的 session 写消息、并继续 emit 流式 token 串进新会话视图。
+   */
+  const interruptTurn = (): void => {
+    if (controller) {
+      controller.abort()
+      permissioner.cancelAll()
+    }
+  }
+
   const deps: TurnDeps = {
     model: clientRef.current,
     modelId: model,
@@ -296,9 +309,36 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     }
   }
 
+  /**
+   * 用新会话完整替换当前会话内容。
+   * 必须先删掉旧字段:createSession / 恢复的旧会话都可能不带 title,
+   * 直接 Object.assign 只覆盖已存在的 key,会让上一个会话的 title 残留,
+   * 表现为"新建会话后标题仍是上一个会话的"(且后续消息不再重新生成标题)。
+   */
+  const replaceSession = (next: Session): void => {
+    for (const key of Object.keys(session))
+      Reflect.deleteProperty(session, key)
+    Object.assign(session, next)
+  }
+
   const resetSession = (): void => {
-    Object.assign(session, createSession(currentCwd))
+    replaceSession(createSession(currentCwd))
     tracker.reset()
+  }
+
+  /** 结构性改动(撤回/分支)与流式写入互斥:回合进行中一律拒绝 */
+  const ensureIdle = (): void => {
+    if (controller)
+      throw new Error('回合进行中,请等待完成或先中断再操作')
+  }
+
+  /** 撤回/分叉后按剩余消息重建用量账本(usage 内嵌在 assistant 消息上) */
+  const rebuildTracker = (): void => {
+    tracker.reset()
+    for (const message of session.messages) {
+      if (message.role === 'assistant' && message.usage)
+        tracker.add(message.usage)
+    }
   }
 
   /** 切换工作目录:工具相对路径/写限制/git 快照/系统提示词全部跟随,并持久化到配置 */
@@ -429,11 +469,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         await persistAsync()
       }
     },
-    abort() {
-      controller?.abort()
-      permissioner.cancelAll()
-    },
+    abort: interruptTurn,
     async newSession(cwd) {
+      // 切换会话前先中断旧回合,防止其流式输出串进新会话
+      interruptTurn()
       // 新组:先切目录,新会话才归属该目录
       if (cwd && resolve(cwd) !== currentCwd)
         await applyCwd(cwd)
@@ -497,6 +536,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       emit({ type: 'notice', text: `工作目录已切换:${currentCwd}`, level: 'info' })
     },
     async resumeSession(id) {
+      // 切换会话前先中断旧回合,防止其流式输出串进目标会话
+      interruptTurn()
       const sessions = await listSessions(sessionsDir)
       const target = sessions.find(s => s.id === id)
       if (!target)
@@ -512,7 +553,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
           emit({ type: 'notice', text: `会话目录不可用:${restored.cwd},仍按当前目录继续`, level: 'warn' })
         }
       }
-      Object.assign(session, restored)
+      replaceSession(restored)
       tracker.reset()
       for (const message of restored.messages) {
         if (message.role === 'assistant' && message.usage)
@@ -527,7 +568,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         return
       }
       if (id === session.id) {
-        Object.assign(session, createSession(currentCwd))
+        replaceSession(createSession(currentCwd))
         tracker.reset()
       }
       emitSessionChanged()
@@ -537,6 +578,38 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
     listSessions: () => listSessions(sessionsDir),
     history: () => session.messages,
+    listTurns: () => computeTurns(session.messages),
+    async rewindToTurn(index) {
+      ensureIdle()
+      const turn = findTurn(computeTurns(session.messages), index)
+      session.messages.splice(turn.startIndex)
+      // 回滚到开头等同清空:标题一并作废,下一条消息重新生成
+      if (turn.startIndex === 0)
+        delete session.title
+      rebuildTracker()
+      await persistAsync()
+      emitSessionChanged()
+      emit({ type: 'notice', text: `已撤回第 ${index} 轮及之后的对话(文件改动不回滚)`, level: 'info' })
+    },
+    async forkFromTurn(index) {
+      ensureIdle()
+      const turn = findTurn(computeTurns(session.messages), index)
+      const fork = createSession(currentCwd)
+      fork.messages = structuredClone(session.messages.slice(0, turn.endIndex + 1))
+      // 中断留下的无回复用户消息不算完整轮次,分叉前裁掉,避免下回合出现连续 user 消息
+      while (fork.messages.length > 0) {
+        const last = fork.messages.at(-1)!
+        if (last.role !== 'user' || last.content.some(b => b.type === 'tool_result'))
+          break
+        fork.messages.pop()
+      }
+      fork.title = compressTitle(turn.userText)
+      await saveSession(fork, sessionsDir)
+      replaceSession(fork)
+      rebuildTracker()
+      emitSessionChanged()
+      emit({ type: 'notice', text: `已从第 ${index} 轮创建分支会话 ${fork.id.slice(0, 8)}(对话内容与上下文记忆已保留)`, level: 'info' })
+    },
     searchSessions: query => searchSessions(query, sessionsDir),
     getModels(): ModelListInfo {
       return {
@@ -632,6 +705,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       deps.model = clientRef.current
       authConfigured = true
       deps.modelId = modelId ?? profile.fallbackModel ?? profile.models[0] ?? deps.modelId
+      // 同步写回 config.model,保证重启后仍以该入口的模型启动,与界面显示一致
+      config.model = deps.modelId
       await saveConfig({ ...config }, configPath)
       emit({ type: 'notice', text: `已启用模型入口「${profile.name}」:${deps.modelId}`, level: 'info' })
     },

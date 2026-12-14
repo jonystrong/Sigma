@@ -4,6 +4,7 @@
   "version": "0.0.0",
   "private": true,
   "description": "Sigma: personal agent CLI for daily dev, work, learning and research",
+  "author": "Sigma",
   "main": "out/main/index.js",
   "engines": {
     "node": ">=20"
@@ -18,12 +19,18 @@
     "dev": "tsx src/cli/main.tsx",
     "desktop:dev": "electron-vite dev",
     "desktop:build": "electron-vite build",
+    "desktop:pack": "electron-vite build && electron-builder --dir --publish never",
+    "dist": "electron-vite build && electron-builder --publish never",
+    "dist:win": "electron-vite build && electron-builder --win --x64 --publish never",
+    "dist:mac": "electron-vite build && electron-builder --mac --publish never",
     "ci": "pnpm run lint && pnpm run typecheck && pnpm run typecheck:desktop && pnpm run knip && pnpm run test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "highlight.js": "^11.12.0",
     "ink": "^8.0.0",
+    "markdown-it": "^15.0.3",
     "react": "^19.3.1",
     "vue": "^3.5.47",
     "zod": "^4.6.7"
@@ -34,6 +41,7 @@
     "@types/react": "^19.3.3",
     "@vitejs/plugin-vue": "^6.1.1",
     "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "eslint": "^10.16.0",
     "eslint-plugin-slop": "^0.1.3",
@@ -42,5 +50,81 @@
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
+  },
+  "build": {
+    "appId": "com.sigma.desktop",
+    "productName": "Sigma",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "asar": true,
+    "npmRebuild": false,
+    "win": {
+      "icon": "build/icon.png",
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "artifactName": "${productName}-${version}-${arch}-setup.${ext}",
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": true,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Sigma"
+    },
+    "portable": {
+      "artifactName": "${productName}-${version}-${arch}-portable.${ext}"
+    },
+    "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.developer-tools",
+      "identity": null,
+      "artifactName": "${productName}-${version}-${arch}.${ext}",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    },
+    "dmg": {
+      "title": "${productName} ${version}"
+    }
   }
 }

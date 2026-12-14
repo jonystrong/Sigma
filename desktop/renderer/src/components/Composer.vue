@@ -1,6 +1,18 @@
 <script setup lang="ts">
+import type { HistoryBrowse } from '../input-history'
 import type { PermissionMode } from '../sigma'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  browseNext,
+  browsePrev,
+  caretOnFirstLine,
+  caretOnLastLine,
+  IDLE_BROWSE,
+  INPUT_HISTORY_KEY,
+  parseInputHistory,
+  pushInputHistory,
+  serializeInputHistory,
+} from '../input-history'
 import {
   abort,
   addAttachments,
@@ -17,6 +29,7 @@ import {
   statusLine,
   switchModel,
 } from '../store'
+import PermissionDialog from './PermissionDialog.vue'
 
 /** 输入框最大高度:约 10 行,超出滚动 */
 const MAX_INPUT_HEIGHT = 240
@@ -28,6 +41,10 @@ const inputEl = ref<HTMLTextAreaElement | null>(null)
 const panelEl = ref<HTMLElement | null>(null)
 const focused = ref(false)
 const openMenu = ref<MenuId | null>(null)
+/** 发送过的输入,↑/↓ 回溯用;localStorage 持久化,重启后仍可翻上一次的记录 */
+const inputHistory = ref<string[]>([])
+/** 历史浏览游标;index 为 null 表示未在浏览 */
+const browse = ref<HistoryBrowse>({ ...IDLE_BROWSE })
 
 /** 斜杠命令菜单:会话/模型/权限有原生 UI,这里只留三条通用命令 */
 const COMMAND_ITEMS = [
@@ -64,6 +81,17 @@ function autoGrow(): void {
 
 watch(composerInput, () => nextTick(autoGrow))
 
+/** 手动编辑(输入/删除)即退出浏览态,当前内容重新成为草稿 */
+function onInput(): void {
+  browse.value = { ...IDLE_BROWSE }
+  autoGrow()
+}
+
+/** 启动时恢复持久化的发送历史 */
+function loadInputHistory(): void {
+  inputHistory.value = parseInputHistory(localStorage.getItem(INPUT_HISTORY_KEY))
+}
+
 function toggleMenu(id: MenuId): void {
   openMenu.value = openMenu.value === id
     ? null
@@ -96,14 +124,64 @@ function addWorkingDir(): void {
 }
 
 function doSend(): void {
+  if (state.busy)
+    return
+  recordSentInput(state.input)
   void sendMessage(state.input)
 }
 
+/** 把发送的输入记入历史并持久化;空白与紧邻重复由 pushInputHistory 过滤 */
+function recordSentInput(text: string): void {
+  browse.value = { ...IDLE_BROWSE }
+  const next = pushInputHistory(inputHistory.value, text)
+  if (next === inputHistory.value)
+    return
+  inputHistory.value = next
+  try {
+    localStorage.setItem(INPUT_HISTORY_KEY, serializeInputHistory(next))
+  }
+  catch {
+    // 隐私模式等写不进去时不影响本次会话功能
+  }
+}
+
+/** 把历史条目回填进输入框,光标移到末尾 */
+function recallEntry(text: string): void {
+  composerInput.value = text
+  nextTick(() => {
+    const el = inputEl.value
+    el?.setSelectionRange(text.length, text.length)
+  })
+}
+
 function onInputKeydown(e: KeyboardEvent): void {
+  const el = inputEl.value
   // Enter 发送,Shift+Enter 换行;输入法组词中的 Enter 不触发
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
     doSend()
+    return
+  }
+  if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey || !el)
+    return
+  // ↑/↓ 回溯发送历史:浏览中始终接管;否则仅在光标位于首行(↑)/末行(↓)时接管,
+  // 多行文本里的光标移动不受影响
+  const browsing = browse.value.index != null
+  if (e.key === 'ArrowUp' && (browsing || caretOnFirstLine(el.value, el.selectionStart ?? 0))) {
+    const { browse: next, text } = browsePrev(browse.value, inputHistory.value, state.input)
+    if (text == null)
+      return
+    e.preventDefault()
+    browse.value = next
+    recallEntry(text)
+  }
+  else if (e.key === 'ArrowDown' && (browsing || caretOnLastLine(el.value, el.selectionEnd ?? 0))) {
+    const { browse: next, text } = browseNext(browse.value, inputHistory.value)
+    if (text == null)
+      return
+    e.preventDefault()
+    browse.value = next
+    recallEntry(text)
   }
 }
 
@@ -127,6 +205,7 @@ function onFocusOut(e: FocusEvent): void {
 }
 
 onMounted(() => {
+  loadInputHistory()
   document.addEventListener('click', onDocClick)
   document.addEventListener('keydown', onGlobalKeydown)
 })
@@ -142,6 +221,8 @@ onUnmounted(() => {
     <div v-if="statusLine" class="status">
       {{ statusLine }}
     </div>
+    <!-- 权限确认紧贴输入框上方,与输入区保持衔接 -->
+    <PermissionDialog />
     <div
       ref="panelEl"
       class="composer"
@@ -154,9 +235,9 @@ onUnmounted(() => {
         v-model="composerInput"
         class="input"
         rows="1"
-        placeholder="输入内容,Enter 发送,Shift+Enter 换行"
+        placeholder="输入内容,Enter 发送,Shift+Enter 换行,↑/↓ 翻历史"
         @keydown="onInputKeydown"
-        @input="autoGrow"
+        @input="onInput"
       />
       <div v-if="state.attachments.length > 0" class="chips">
         <span v-for="a in state.attachments" :key="a.path" class="chip">
@@ -173,7 +254,7 @@ onUnmounted(() => {
           </div>
         </span>
         <span class="tb-item">
-          <button class="tb-btn" title="斜杠命令" @click.stop="toggleMenu('command')">⌘ 命令 ▾</button>
+          <button class="tb-btn" title="斜杠命令" @click.stop="toggleMenu('command')">⌘</button>
           <div v-if="openMenu === 'command'" class="menu">
             <button
               v-for="c in COMMAND_ITEMS"
@@ -187,7 +268,7 @@ onUnmounted(() => {
         </span>
         <span class="tb-item">
           <button class="tb-btn" title="切换模型" @click.stop="toggleMenu('model')">
-            模型: {{ modelLabel }} ▾
+            {{ modelLabel }}
           </button>
           <div v-if="openMenu === 'model'" class="menu">
             <button
@@ -203,7 +284,7 @@ onUnmounted(() => {
         </span>
         <span class="tb-item">
           <button class="tb-btn" title="权限模式" @click.stop="toggleMenu('mode')">
-            模式: {{ modeLabel }} ▾
+            {{ modeLabel }}
           </button>
           <div v-if="openMenu === 'mode'" class="menu">
             <button
@@ -218,10 +299,10 @@ onUnmounted(() => {
           </div>
         </span>
         <button v-if="state.busy" class="send stop" title="停止" @click="abort">
-          停止 ⏹
+          ⏹
         </button>
         <button v-else class="send" title="发送" :disabled="!canSend" @click="doSend">
-          发送 ➤
+          ➤
         </button>
       </div>
     </div>

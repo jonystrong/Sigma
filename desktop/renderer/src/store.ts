@@ -1,4 +1,4 @@
-import type { AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
 import { computed, reactive } from 'vue'
 import { sigma } from './sigma'
 
@@ -7,7 +7,7 @@ interface Notice {
   text: string
 }
 
-export type ThemeMode = 'light' | 'dark'
+type ThemeMode = 'light' | 'dark'
 
 /** 模型下拉项:value 是实际模型 id,label 优先用别名显示名 */
 export interface ModelOption {
@@ -32,6 +32,8 @@ export const permissionModeOptions = (Object.keys(PERMISSION_MODE_LABELS) as Per
 export interface SigmaState {
   snapshot: EngineSnapshot | null
   entries: ChatEntry[]
+  /** 当前会话的轮次列表(锚点大纲栏/撤回/分支用) */
+  turns: EngineTurn[]
   streaming: { thinking: string, text: string }
   busy: boolean
   /** 当前正在执行的工具(spinner 文案用) */
@@ -40,8 +42,12 @@ export interface SigmaState {
   notices: Notice[]
   setupNeeded: boolean
   sidebarVisible: boolean
+  /** 右侧工具栏展开状态(内容待定,先占位空白侧栏) */
+  toolbarVisible: boolean
   /** 侧边栏宽度(px),拖拽右边缘调整,localStorage 持久化 */
   sidebarWidth: number
+  /** 右侧工具栏宽度(px),拖拽左边缘调整,localStorage 持久化 */
+  toolbarWidth: number
   modelPanelVisible: boolean
   credentialsDialogVisible: boolean
   /** 聊天记录搜索关键词;空串表示未过滤 */
@@ -72,6 +78,7 @@ export interface SigmaState {
 export const state = reactive<SigmaState>({
   snapshot: null,
   entries: [],
+  turns: [],
   streaming: { thinking: '', text: '' },
   busy: false,
   activeTool: null,
@@ -79,7 +86,9 @@ export const state = reactive<SigmaState>({
   notices: [],
   setupNeeded: false,
   sidebarVisible: true,
+  toolbarVisible: false,
   sidebarWidth: 240,
+  toolbarWidth: 280,
   modelPanelVisible: false,
   credentialsDialogVisible: false,
   searchQuery: '',
@@ -175,7 +184,7 @@ export const credBanner = computed(() => {
 })
 
 /** 当前启用的模型入口档案;未启用或已失效时为 null */
-export const activeProfile = computed<ModelProfile | null>(() => {
+const activeProfile = computed<ModelProfile | null>(() => {
   const info = state.profiles
   if (!info?.activeProfileId)
     return null
@@ -243,6 +252,11 @@ export function toggleSidebar(): void {
   state.sidebarVisible = !state.sidebarVisible
 }
 
+/** 切换右侧工具栏显隐(内容待定,先占位空白侧栏) */
+export function toggleToolbar(): void {
+  state.toolbarVisible = !state.toolbarVisible
+}
+
 const SIDEBAR_WIDTH_KEY = 'sigma-sidebar-width'
 const SIDEBAR_MIN_WIDTH = 180
 const SIDEBAR_MAX_WIDTH = 460
@@ -265,6 +279,30 @@ export function setSidebarWidth(width: number): void {
 
 export function persistSidebarWidth(): void {
   localStorage.setItem(SIDEBAR_WIDTH_KEY, String(state.sidebarWidth))
+}
+
+const TOOLBAR_WIDTH_KEY = 'sigma-toolbar-width'
+const TOOLBAR_MIN_WIDTH = 200
+const TOOLBAR_MAX_WIDTH = 520
+
+function clampToolbarWidth(width: number): number {
+  return Math.min(TOOLBAR_MAX_WIDTH, Math.max(TOOLBAR_MIN_WIDTH, Math.round(width)))
+}
+
+/** 启动时恢复右侧工具栏宽度(默认 280),越界值夹回区间 */
+export function initToolbarWidth(): void {
+  const saved = Number(localStorage.getItem(TOOLBAR_WIDTH_KEY))
+  if (Number.isFinite(saved) && saved > 0)
+    state.toolbarWidth = clampToolbarWidth(saved)
+}
+
+/** 拖拽过程中实时改宽度;不动 localStorage,避免每帧写盘 */
+export function setToolbarWidth(width: number): void {
+  state.toolbarWidth = clampToolbarWidth(width)
+}
+
+export function persistToolbarWidth(): void {
+  localStorage.setItem(TOOLBAR_WIDTH_KEY, String(state.toolbarWidth))
 }
 
 function pushEntry(entry: ChatEntry): void {
@@ -300,13 +338,17 @@ function formatDuration(ms: number): string {
     : `${(ms / 1000).toFixed(1)}s`
 }
 
+/** 进行中的轮次序号:user-message 开新轮时推进,轮内条目据此打标 */
+let pendingTurn: number | null = null
+
 /** 把流式片段落盘为条目:thinking 在前,assistant 在后,顺序不可换 */
 function flushStreaming(): void {
   const { thinking, text } = state.streaming
+  const turn = pendingTurn ?? undefined
   if (thinking)
-    pushEntry({ kind: 'thinking', text: thinking })
+    pushEntry({ kind: 'thinking', text: thinking, turn })
   if (text)
-    pushEntry({ kind: 'assistant', text })
+    pushEntry({ kind: 'assistant', text, turn })
   state.streaming.thinking = ''
   state.streaming.text = ''
 }
@@ -318,40 +360,52 @@ function discardStreaming(): void {
   state.activeTool = null
 }
 
-/** 把会话消息还原成日志条目:切换/恢复会话后日志区不再是空白 */
-function historyToEntries(messages: AgentMessage[]): ChatEntry[] {
+/** 把会话消息还原成日志条目:切换/恢复会话后日志区不再是空白;条目带所属轮次 */
+function historyToEntries(messages: AgentMessage[], turns: EngineTurn[]): ChatEntry[] {
+  const turnOfMessage = new Map<number, number>()
+  for (const turn of turns) {
+    for (let i = turn.startIndex; i <= turn.endIndex; i++)
+      turnOfMessage.set(i, turn.index)
+  }
   const entries: ChatEntry[] = []
   const toolNames = new Map<string, string>()
-  for (const message of messages) {
+  for (const [mi, message] of messages.entries()) {
+    const turn = turnOfMessage.get(mi)
+    const withTurn = <T>(entry: T): T & { turn?: number } => ({
+      ...entry,
+      ...(turn != null
+        ? { turn }
+        : {}),
+    })
     for (const block of message.content) {
       switch (block.type) {
         case 'text':
-          entries.push({
+          entries.push(withTurn({
             kind: message.role === 'user'
               ? 'user'
               : 'assistant',
             text: block.text,
-          })
+          }))
           break
         case 'thinking':
-          entries.push({ kind: 'thinking', text: block.text })
+          entries.push(withTurn({ kind: 'thinking', text: block.text }))
           break
         case 'tool_use':
           toolNames.set(block.id, block.name)
-          entries.push({
+          entries.push(withTurn({
             kind: 'tool',
             name: block.name,
             inputPreview: preview(JSON.stringify(block.input) ?? ''),
-          })
+          }))
           break
         case 'tool_result':
-          entries.push({
+          entries.push(withTurn({
             kind: 'toolResult',
             name: toolNames.get(block.toolUseId) ?? '工具',
             ok: !block.isError,
             duration: '',
             preview: preview(block.output),
-          })
+          }))
           break
       }
     }
@@ -359,14 +413,42 @@ function historyToEntries(messages: AgentMessage[]): ChatEntry[] {
   return entries
 }
 
+/** 按会话内嵌 usage 重算累计用量(撤回/分支后与剩余消息保持一致) */
+function sumMessageUsage(messages: AgentMessage[]): { inputTokens: number, outputTokens: number } {
+  const totals = { inputTokens: 0, outputTokens: 0 }
+  for (const message of messages) {
+    if (message.role === 'assistant' && message.usage) {
+      totals.inputTokens += message.usage.inputTokens
+      totals.outputTokens += message.usage.outputTokens
+    }
+  }
+  return totals
+}
+
 async function loadHistory(): Promise<void> {
   try {
-    state.entries = historyToEntries(await sigma().history())
+    const [messages, turns] = await Promise.all([
+      sigma().history(),
+      sigma().listTurns(),
+    ])
+    state.entries = historyToEntries(messages, turns)
+    state.turns = turns
+    state.totals = sumMessageUsage(messages)
   }
   catch (error) {
     pushError(error instanceof Error
       ? error.message
       : String(error))
+  }
+}
+
+/** 刷新轮次列表(锚点大纲栏);辅助功能,失败不打扰主流程 */
+async function refreshTurns(): Promise<void> {
+  try {
+    state.turns = await sigma().listTurns()
+  }
+  catch {
+    // 锚点数据滞后一拍无妨
   }
 }
 
@@ -505,10 +587,12 @@ export async function fetchModels(baseURL: string, apiKey: string): Promise<stri
 function handleEvent(event: EngineEvent): void {
   switch (event.type) {
     case 'user-message':
-      pushEntry({ kind: 'user', text: event.text })
+      pendingTurn = state.turns.length + 1
+      pushEntry({ kind: 'user', text: event.text, turn: pendingTurn })
       break
     case 'agent-event': {
       const e = event.event
+      const turn = pendingTurn ?? undefined
       switch (e.type) {
         case 'text_delta':
           state.streaming.text += e.text
@@ -523,6 +607,7 @@ function handleEvent(event: EngineEvent): void {
             kind: 'tool',
             name: e.name,
             inputPreview: preview(JSON.stringify(e.input) ?? ''),
+            turn,
           })
           break
         case 'tool_result':
@@ -533,6 +618,7 @@ function handleEvent(event: EngineEvent): void {
             ok: !e.isError,
             duration: formatDuration(e.durationMs),
             preview: preview(e.preview ?? ''),
+            turn,
           })
           break
         case 'usage':
@@ -551,6 +637,7 @@ function handleEvent(event: EngineEvent): void {
         kind: 'summary',
         text: `迭代 ${s.iterations} 轮 · in ${s.usage.inputTokens} / out ${s.usage.outputTokens} · 累计 in ${state.totals.inputTokens} / out ${state.totals.outputTokens}${s.autoCompacted ? ' · 已压缩上下文' : ''}`,
       })
+      void refreshTurns()
       void refreshSnapshot()
       void refreshSessions()
       break
@@ -560,6 +647,8 @@ function handleEvent(event: EngineEvent): void {
       pushError(event.message)
       if (event.auth === true)
         state.setupNeeded = true
+      // 中断也会留下无回复的轮次,锚点列表同步一拍
+      void refreshTurns()
       break
     case 'busy':
       state.busy = event.busy
@@ -586,6 +675,8 @@ function handleEvent(event: EngineEvent): void {
       }
       if (switching) {
         state.entries.length = 0
+        state.turns = []
+        pendingTurn = null
         discardStreaming()
         state.totals.inputTokens = 0
         state.totals.outputTokens = 0
@@ -604,7 +695,7 @@ function handleEvent(event: EngineEvent): void {
 let connected = false
 
 /** 订阅引擎事件流,应用启动时调用一次 */
-export function connectEvents(): void {
+function connectEvents(): void {
   if (connected)
     return
   connected = true
@@ -727,7 +818,7 @@ export async function setPermissionMode(mode: PermissionMode): Promise<void> {
 }
 
 /** 切换工作目录:引擎侧重建会话与工具面,快照需刷新以拿到新 cwd */
-export async function setWorkingDirectory(dir: string): Promise<void> {
+async function setWorkingDirectory(dir: string): Promise<void> {
   try {
     await sigma().setWorkingDirectory(dir)
   }
@@ -840,6 +931,39 @@ export async function resumeSession(id: string): Promise<void> {
       ? error.message
       : String(error))
   }
+}
+
+/** 撤回(会话回滚):删除该轮及之后的全部消息,模型上下文同步回退;文件改动不回滚 */
+export async function rewindTurn(index: number): Promise<void> {
+  try {
+    await sigma().rewindToTurn(index)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  // 同会话的 session-changed 只刷快照不重载日志,这里显式重载
+  await loadHistory()
+  await refreshSessions()
+  void refreshSnapshot()
+}
+
+/** 从某轮分叉:引擎新建会话保留到该轮为止的内容与记忆并切换过去 */
+export async function forkFromTurn(index: number): Promise<void> {
+  try {
+    await sigma().forkFromTurn(index)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  // 引擎切换会话发 session-changed(不同 id)自动重载日志,这里补齐侧栏列表
+  await refreshSessions()
+  void refreshSnapshot()
 }
 
 /** 会话删除按钮进入待确认状态 */
@@ -990,33 +1114,6 @@ export async function removeGroup(cwd: string): Promise<void> {
   await applyGroupMeta(cwd, null)
   await refreshSessions()
   void refreshSnapshot()
-}
-
-export async function addModel(id: string): Promise<void> {
-  try {
-    await sigma().addModel(id)
-  }
-  catch (error) {
-    pushError(error instanceof Error
-      ? error.message
-      : String(error))
-    return
-  }
-  await loadModels()
-  await refreshSnapshot()
-}
-
-export async function removeModel(id: string): Promise<void> {
-  try {
-    await sigma().removeModel(id)
-  }
-  catch (error) {
-    pushError(error instanceof Error
-      ? error.message
-      : String(error))
-    return
-  }
-  await loadModels()
 }
 
 export async function switchModel(id: string): Promise<void> {

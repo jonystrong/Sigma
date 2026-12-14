@@ -2,26 +2,24 @@
  * window.sigma 桥的镜像类型:与 desktop/preload/index.ts 保持一致。
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
-import type { EngineEvent, EngineSnapshot, ModelListInfo, ModelProfile, ModelProfilesInfo, SendMessageResult } from '../../../src/agent/types'
-import type { AgentEvent, AgentMessage, TokenUsage, TurnSummary } from '../../../src/core/types'
+import type { EngineEvent, EngineSnapshot, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
+import type { AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
+import type { EngineTurn } from '../../../src/session/turns'
 
 export type {
-  AgentEvent,
   AgentMessage,
   EngineEvent,
   EngineSnapshot,
+  EngineTurn,
   ModelListInfo,
   ModelProfile,
   ModelProfilesInfo,
   PermissionMode,
   PermissionRequest,
-  SendMessageResult,
   SessionSearchHit,
   SessionSummary,
-  TokenUsage,
-  TurnSummary,
 }
 
 /** 文件选择器返回的单个文件(仅路径与文件名) */
@@ -51,6 +49,9 @@ export interface SigmaBridge {
   newSession: (cwd?: string) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>
   history: () => Promise<AgentMessage[]>
+  listTurns: () => Promise<EngineTurn[]>
+  rewindToTurn: (index: number) => Promise<void>
+  forkFromTurn: (index: number) => Promise<void>
   searchSessions: (query: string) => Promise<SessionSearchHit[]>
   resumeSession: (id: string) => Promise<void>
   removeSession: (id: string) => Promise<void>
@@ -96,13 +97,13 @@ export function sigma(): SigmaBridge {
   return window.sigma
 }
 
-/** 聊天日志的条目联合:事件流到 UI 的唯一表达 */
+/** 聊天日志的条目联合:事件流到 UI 的唯一表达;turn 是所属轮次序号(锚点/操作按钮用) */
 export type ChatEntry
-  = | { kind: 'user', text: string }
-    | { kind: 'assistant', text: string }
-    | { kind: 'thinking', text: string }
-    | { kind: 'tool', name: string, inputPreview: string }
-    | { kind: 'toolResult', name: string, ok: boolean, duration: string, preview: string }
+  = | { kind: 'user', text: string, turn?: number }
+    | { kind: 'assistant', text: string, turn?: number }
+    | { kind: 'thinking', text: string, turn?: number }
+    | { kind: 'tool', name: string, inputPreview: string, turn?: number }
+    | { kind: 'toolResult', name: string, ok: boolean, duration: string, preview: string, turn?: number }
     | { kind: 'info', text: string }
     | { kind: 'error', text: string }
     | { kind: 'summary', text: string }

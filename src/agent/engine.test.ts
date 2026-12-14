@@ -1,4 +1,6 @@
+import type { AgentEvent } from '../core/types'
 import type { MockTurn } from '../model/mock'
+import type { ModelClient } from '../model/types'
 import type { ToolSpec } from '../tools/types'
 import type { EngineEvent } from './types'
 // @env node
@@ -239,6 +241,69 @@ describe('agentEngine', () => {
     expect(grouped.find(s => s.id === engine.snapshot().sessionId)?.cwd).toBe(otherDir)
     expect(grouped.find(s => s.id === firstId)?.cwd).toBe(dir)
   })
+
+  it('switching sessions aborts the in-flight turn so old tokens stop', async () => {
+    // 一个会挂起的模型流:发出首个 token 后等待中断信号,再检测是否被 abort。
+    // 用来验证切会话时旧回合被真正中断,而非继续往新会话视图 emit token。
+    let resolveFirstToken: (() => void) | null = null
+    const firstToken = new Promise<void>((resolve) => {
+      resolveFirstToken = resolve
+    })
+    let abortedSeen = false
+    const blockingClient: ModelClient = {
+      async* stream(req) {
+        const delta: AgentEvent = { type: 'text_delta', text: '半截' }
+        yield delta
+        resolveFirstToken?.()
+        await firstToken
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) {
+            abortedSeen = true
+            resolve()
+            return
+          }
+          req.signal?.addEventListener('abort', () => {
+            abortedSeen = true
+            resolve()
+          }, { once: true })
+        })
+        // 中断后不再补发 message_stop,loop 会按中断契约收尾
+      },
+    }
+
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-switch-'))
+    const events: EngineEvent[] = []
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: blockingClient,
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+    engine.onEvent(event => events.push(event))
+
+    // 发一条消息,流会挂在首个 token 之后
+    const sending = engine.sendMessage('会挂起的提问')
+    await firstToken
+    await vi.waitFor(() => {
+      expect(events.filter(e => e.type === 'agent-event' && e.event.type === 'text_delta').length).toBe(1)
+    })
+
+    // 切到新会话:应先中断旧回合
+    await engine.newSession()
+    const result = await sending
+
+    expect(result.ok).toBe(false)
+    if (result.ok)
+      throw new Error('expected aborted turn')
+    expect(result.aborted).toBe(true)
+    expect(abortedSeen).toBe(true)
+    expect(engine.snapshot().messageCount).toBe(0)
+    // 中断后不应再有新的 text_delta(旧 token 不串台)
+    expect(events.filter(e => e.type === 'agent-event' && e.event.type === 'text_delta').length).toBe(1)
+  })
 })
 
 describe('agentEngine model profiles', () => {
@@ -437,5 +502,105 @@ describe('agentEngine session title', () => {
     const first = engine.snapshot().title
     await engine.sendMessage('第二问完全不同的内容,不应该改变标题')
     expect(engine.snapshot().title).toBe(first)
+  })
+
+  it('clears the title on new session so the next message generates a fresh one', async () => {
+    const { engine } = await makeEngine([
+      { text: 'ok' },
+      { text: 'ok' },
+    ])
+    await engine.sendMessage('第一个会话的标题')
+    expect(engine.snapshot().title).toBe('第一个会话的标题')
+
+    await engine.newSession()
+    // 新建会话必须清空旧标题,否则会一直显示上一个会话的标题
+    expect(engine.snapshot().title).toBeUndefined()
+
+    await engine.sendMessage('第二个会话的新标题')
+    expect(engine.snapshot().title).toBe('第二个会话的新标题')
+  })
+})
+
+describe('agentEngine rewind and fork', () => {
+  it('rewinds to a turn, dropping it and everything after, and persists the truncation', async () => {
+    const { engine, dir } = await makeEngine([
+      { text: '第一答' },
+      { text: '第二答' },
+    ])
+    await engine.sendMessage('第一问')
+    await engine.sendMessage('第二问')
+    expect(engine.snapshot().messageCount).toBe(4)
+    expect(engine.listTurns().map(t => t.index)).toEqual([1, 2])
+
+    await engine.rewindToTurn(2)
+
+    expect(engine.snapshot().messageCount).toBe(2)
+    expect(engine.listTurns().map(t => t.index)).toEqual([1])
+    expect(engine.history()[0]?.content[0]).toMatchObject({ type: 'text', text: '第一问' })
+    const sessionFile = await readFile(join(dir, `${engine.snapshot().sessionId}.json`), 'utf8')
+    expect(sessionFile).not.toContain('第二问')
+  })
+
+  it('rewinding past the first turn empties the session and resets the title', async () => {
+    const { engine } = await makeEngine([
+      { text: 'ok' },
+    ])
+    await engine.sendMessage('第一问')
+    expect(engine.snapshot().title).toBeTruthy()
+
+    await engine.rewindToTurn(1)
+
+    expect(engine.snapshot().messageCount).toBe(0)
+    expect(engine.snapshot().title).toBeUndefined()
+    expect(engine.listTurns()).toEqual([])
+  })
+
+  it('rejects out-of-range rewind indices', async () => {
+    const { engine } = await makeEngine([])
+    await engine.sendMessage('第一问')
+    await expect(engine.rewindToTurn(2)).rejects.toThrow('找不到第 2 轮对话')
+  })
+
+  it('forks from a turn into a new session keeping the prefix and switches over', async () => {
+    const { engine, events, dir } = await makeEngine([
+      { text: '第一答' },
+      { text: '第二答' },
+    ])
+    await engine.sendMessage('第一问')
+    await engine.sendMessage('第二问')
+    const oldId = engine.snapshot().sessionId
+
+    await engine.forkFromTurn(1)
+
+    const snap = engine.snapshot()
+    expect(snap.sessionId).not.toBe(oldId)
+    expect(snap.messageCount).toBe(2)
+    expect(snap.title).toContain('第一问')
+    const forkedFile = await readFile(join(dir, `${snap.sessionId}.json`), 'utf8')
+    expect(forkedFile).not.toContain('第二问')
+    // 原会话文件不受影响
+    const oldFile = await readFile(join(dir, `${oldId}.json`), 'utf8')
+    expect(oldFile).toContain('第二问')
+    const changed = events.filter(e => e.type === 'session-changed').at(-1)
+    expect(changed && changed.type === 'session-changed' && changed.sessionId).toBe(snap.sessionId)
+  })
+
+  it('fork trims a dangling user message left by an interrupted turn', async () => {
+    const { engine } = await makeEngine([
+      { text: '第一答' },
+    ])
+    await engine.sendMessage('第一问')
+    // 模拟中断:直接追加一条没有回复的用户消息(abort 契约下也会出现)
+    engine.history().push({
+      role: 'user',
+      content: [
+        { type: 'text', text: '半截输入' },
+      ],
+    })
+
+    await engine.forkFromTurn(2)
+
+    expect(engine.snapshot().messageCount).toBe(2)
+    expect(engine.history().at(-1)?.content[0]).toMatchObject({ text: '第一答' })
   })
 })

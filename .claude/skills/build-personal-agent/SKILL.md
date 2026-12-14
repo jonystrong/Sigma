@@ -1,19 +1,31 @@
 ---
 name: build-personal-agent
-description: 用 TypeScript 开发或扩展用户 personal agent CLI 工具(用于日常工作/开发/学习/研究)。触发场景:用户要求创建自己的 agent、新增/修改 agent 工具、调整 agent loop、权限、会话持久化、上下文压缩、子代理、MCP 接入、系统提示词组装等 harness 能力,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑开发顺序与避坑清单,架构模式经 claw-code(claude-code 净室重写)项目验证。
+description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / Electron 桌面)的架构宪法。触发场景:创建自己的 agent、新增/修改工具、调整 agent loop、权限与受控边界、上下文压缩与长期记忆、任务执行流水线、断点续跑与链路追踪、子代理、hooks、MCP 接入、系统提示词组装,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑顺序与避坑清单;v2 起把「受控边界 / 记忆不灭 / 流水线固定 / 断点可续」四条治理约束写成硬契约,每条附机器可判的验收标准。
 ---
 
-# build-personal-agent:个人 Agent 工具开发指南
+# build-personal-agent:个人 Agent 工具开发指南(v2)
 
-你的任务:协助用户用 TypeScript 开发一款**自己使用的 agent CLI 工具**。本 skill 是这套工具的架构宪法——所有实现决策优先遵循这里的契约;用户明确提出不同选择时,以用户为准并记入文末「已确定的用户决策」。
+你的任务:协助用户用 TypeScript 开发一款**自己使用的 agent 工具**。本 skill 是这套工具的架构宪法——所有实现决策优先遵循这里的契约;用户明确提出不同选择时,以用户为准并记入文末「已确定的用户决策」。
 
-设计出处:本 skill 的架构模式提炼自 claw-code 项目(一个经全源码审计的 claude-code 净室重写)的验证实践,核心理念是 **"内核纯净、边界适配、fail-honest"**。
+设计出处:架构模式提炼自 claw-code(claude-code 净室重写)的验证实践,核心理念 **"内核纯净、边界适配、fail-honest"**;v2 在其上叠加一层**治理契约**,回答"这个 agent 凭什么不会越界、不会失忆、不会跑偏、不会一断就废"。
+
+## 0. 版本关系与裁决顺序
+
+| 版本 | 覆盖范围 | 状态 |
+|---|---|---|
+| v1(本文 §1-§5 主体) | harness 骨架:loop / 工具 / 权限偏序 / 会话 / 压缩 / 提示词 / 子代理 / MCP | 已落地(M0-M6) |
+| v2 新增(§2、§6.3-§6.9、§7、§8 G1-G4、§13) | 治理层:受控边界、记忆归档、七阶段流水线、断点续跑 | 待实施 |
+
+**冲突裁决顺序**:用户当前明确指令 > §2 四条红线 > 本文其余契约 > 现有代码习惯。
+红线不允许"这次是特殊情况"绕过;确实要改红线,先改本文并记入决策记录,再改代码。
+
+实施顺序建议:G1 → G2 → G3 → G4(理由见 §8)。**不要并行铺开**,治理层每一步都要能被测试证明。
 
 ---
 
 ## 1. 产品定位(先和用户对齐,不要跳过)
 
-一款终端 REPL 形态的个人 agent,服务四个场景:
+一款终端 REPL / 桌面端形态的个人 agent,服务四个场景:
 
 | 场景 | 核心工具 |
 |---|---|
@@ -22,23 +34,72 @@ description: 用 TypeScript 开发或扩展用户 personal agent CLI 工具(用�
 | 学习 | node REPL 快速实验、web_fetch、web_search |
 | 研究 | 网页/论文抓取转 markdown、长期笔记、子代理调研 |
 
-**MVP 原则**:宁可先交付「3 个工具 + 稳定 loop + 会话恢复」,也不要一次铺开 18 个工具。工具数量增长时再引入延迟加载(见 §5 ToolSearch)。
+**MVP 原则**:宁可先交付「3 个工具 + 稳定 loop + 会话恢复」,也不要一次铺开 18 个工具。工具数量增长时再引入延迟加载(§6.3 ToolSearch)。
 
-开工前确认三件事(用户未说则用默认):① 产品名与命令名;② 模型接入方式(默认 Anthropic API key + 可配置 baseURL 网关);③ 权限默认模式(个人机器建议 `dangerFullAccess`,但机制必须存在;Sigma 实际默认 `workspaceWrite`,见文末决策记录)。
+开工前确认三件事(用户未说则用默认):① 产品名与命令名;② 模型接入方式(默认 Anthropic API key + 可配置 baseURL 网关);③ 权限默认模式(个人机器建议 `workspaceWrite`;`allow` 属全自动,必须走 §6.4 授权,不做默认值)。
 
 ---
 
-## 2. 技术选型(默认栈,用户可覆盖)
+## 2. 四条红线(治理契约,违反即返工)
+
+这一节是 v2 的核心。每条红线都给出**定义**、**机器可判的判定标准**(能写成测试)与**反例**(看到就该拒收的实现)。
+
+### R1 受控边界:敏感操作不经过模型的手
+
+- **定义**:能力越大,越不能由模型自己按下按钮。凡属 `sensitive` / `irreversible` 的动作,要么进**询问门**(结构化、信息完整、可拒绝),要么**移交给用户执行**(handoff);全自动模式是一次**显式授权**,不是一个开关。
+- **判定标准**:
+  1. 全自动模式(`allow` / 全工具无确认)无法通过任何单步操作开启——只能由 UI 二次确认产生 `AutoModeGrant`(带作用域、到期时间、授予来源)。
+  2. 模型侧不存在任何可修改权限、可创建 grant 的工具(权限不在 registry 里,不可被 tool_call 触达)。
+  3. 未声明敏感度的工具按 `sensitive` 处理(不是按 reversible)。
+  4. 每次 gate 决策(pass/ask/handoff/deny)都有审计记录,可在事后回答"当时谁在什么模式下放行了什么"。
+- **反例**:`/permissions allow` 直接生效;下拉框切到"完全访问"弹都不弹;把"不要执行危险命令"写进 system prompt 就当约束成立;y/N 弹窗只显示命令前 200 字符。
+
+### R2 记忆不灭:从上下文里移除的东西,盘上必须先有一份
+
+- **定义**:压缩是**搬家**,不是删除。任何被移出上下文的原文,必须先无损落盘,再生成**能指回原文**的摘要;模型不确定时能顺着指针回查。
+- **判定标准**:
+  1. 压缩顺序固定为 `归档 → 摘要(带指针) → 原子替换 messages`,任一步失败则**放弃本次压缩**,上下文保持不变(fail-honest)。
+  2. 归档文件存**原始消息块**,不存摘要、不截断、不改写。
+  3. 摘要首行携带 `archive: <segmentId> · messages[<from>..<to>] · sha256:<8>`,可程序化解析。
+  4. 存在 `memory_search` / `memory_read` 两个工具,且能从 segment 还原出原文。
+  5. 反幻觉是**阶梯**而不是口号:上下文 → 摘要 → 回查原文 → 工具实测 → 问用户;每一级都要在链路里留下 `evidence`。
+- **反例**:压完直接覆盖会话文件;摘要是一段自由文本、无 id 无区间;记忆只能"追加"不能"检索";模型自己也说"我记得你之前提过……"却没有任何回查记录。
+
+### R3 流水线固定:每个任务都走同一套阶段,顺序不可换
+
+- **定义**:用户消息不是直接丢给模型自由发挥,而是先**成型**(摘要 + 验收条件),再**拆步**,再**定位**,再**找现成能力**,再**动手**,再**逐步校验**,最后**对照原始诉求验收**。
+- **判定标准**:
+  1. `Phase` 状态机严格单调推进:`ingest → plan → locate → capability → act → verify-step → verify-turn`,不允许跳阶(空阶段可以立即通过,但必须留痕)。
+  2. 每个步骤有非空 `doneWhen`,且 `verify-step` 必须逐条核对,不能只判断"工具没报错"。
+  3. 定位失败**不等于任务失败**:`suspended` + 继续下一步;后续任一步命中该描述时用 `resolve_suspended` 引用执行。禁止编造路径。
+  4. 动手前必须留一条 capability 探测结论(复用了什么 / 为什么没有可复用项)。
+  5. `verify-turn` 必须能产出 `unverified` 列表;有 `unverified` 时不得使用"已完成"表述。
+- **反例**:模型上来就 `write_file`;locate 阶段直接全盘 grep 当定位;步骤失败就整体放弃;跑完只说"已经帮你改好了",没有对照原始要求。
+
+### R4 断点可续:进程被杀,任务不死
+
+- **定义**:执行的每一个状态都必须可序列化、可原子落盘、可被外部读取。中断默认是**暂停**(保留断点),不是销毁。
+- **判定标准**:
+  1. 用户中断默认走 `pause`:停在两次工具调用之间的安全边界,写 checkpoint + 半截产出,状态置 `waiting-user`。
+  2. 杀掉进程重启后,能从 checkpoint 续跑;恢复前校验 `planHash` 与消息前缀对齐,不齐则拒绝自动续跑并说明原因。
+  3. 每个阶段、每个步骤的开始/结束/失败/挂起,都有 append-only trace 记录(含 `seq`、`ts`、`stepId`)。
+  4. 每步有绑定 `stepId` 的思考摘要(≤3 句)呈现给用户,可在 UI 展开;思考不进最终回答正文。
+  5. `done` 的步骤恢复时跳过;`running` 的重跑前,非幂等步骤必须用户确认。
+- **反例**:中断即"本轮未完成的回复已丢弃";断点只活在内存 `AbortController` 里;`TurnSummary` 只有 token 数;思考流式输出但不知道属于哪一步。
+
+---
+
+## 3. 技术选型(默认栈,用户可覆盖)
 
 ```
-Node.js ≥ 20(推荐 22)+ TypeScript 5.x + ESM
+Node.js ≥ 20(推荐 22)+ TypeScript 5.x/6.x + ESM
 模型接入: @anthropic-ai/sdk(流式 + tool use;baseURL 可换网关)
 输入校验: zod(单一来源:推导 JSON Schema 给 API + 运行时校验 + 类型推导)
   - zod v4 原生 z.toJSONSchema();v3 用 zod-to-json-schema
-CLI: readline 接口 + 手写 ANSI 渲染起步(不引入 ink,直到需要全屏布局)
+CLI: Ink(React)渲染;桌面端 Electron + Vue(v1 已采用)
 子进程: node:child_process(spawn,注意 Windows shell 差异)
-测试: vitest;进程外壳: tsx 或编译后 node 运行
-存储: JSON 文件,~/.<产品名>/(sessions/, credentials.json, todos.json)
+测试: vitest;进程外壳: tsx 或编译后 node
+存储: JSON 文件,~/.<产品名>/ (sessions/ memory/ traces/ checkpoints/ audit/ credentials.json todos.json)
 MCP(后期): @modelcontextprotocol/sdk 的 stdio client
 ```
 
@@ -46,55 +107,58 @@ MCP(后期): @modelcontextprotocol/sdk 的 stdio client
 
 ---
 
-## 3. 目录蓝图
+## 4. 目录蓝图
 
 ```
 src/
 ├── core/            # ★ agent loop,纯编排,零直接 IO
 │   ├── types.ts     #    AgentEvent / AgentMessage / ContentBlock / TurnSummary
-│   ├── loop.ts      #    runTurn(session, deps)
+│   ├── ports.ts     #    ★ v2 新增:注入接口(TraceSink/CheckpointStore/MemoryStore/Gate/Clock)
+│   ├── loop.ts      #    runTurn(session, deps) —— 七阶段编排都在这里,但不碰 IO
 │   └── usage.ts     #    UsageTracker(含 fromSession 恢复)
-├── model/           # ModelClient 接口 + 实现
-│   ├── types.ts     #    interface ModelClient / ModelRequest
-│   ├── anthropic.ts #    官方 SDK 适配 → AgentEvent 流
-│   └── mock.ts      #    ★ 测试用脚本化客户端,M0 就必须有
-├── tools/           # 工具注册表 + 各工具实现(一文件一工具)
-│   ├── types.ts     #    ToolSpec / ToolResult / ToolContext
-│   ├── registry.ts  #    defineTool / ToolRegistry
-│   └── bash.ts file.ts search.ts web.ts todo.ts ...
-├── permissions/
-│   ├── types.ts     #    PermissionMode 偏序 + Decision
-│   ├── policy.ts    #    authorize(纯函数)
-│   └── prompter.ts  #    PermissionPrompter 接口,CLI 实现放 cli/
+├── model/           # ModelClient 接口 + 实现(anthropic.ts / mock.ts)
+├── tools/           # 工具注册表 + 一文件一工具(+ requiredPermission / sensitivity)
+├── permissions/     # 三档偏序 + 纯函数 authorize + prompter 接口
+├── governance/      # ★ v2:敏感度分级、handoff、AutoModeGrant、审计 sink
+├── memory/          # ★ v2:归档、索引、摘要指针、检索
+├── pipeline/        # ★ v2:brief / plan / locate / capability / verify
+├── trace/           # ★ v2:trace writer + checkpoint 原子读写
 ├── session/         # Session 模型 + 严格校验加载 + 原子写盘
-├── compaction/      # 阈值判断 + Summarizer 接口(启发式/模型两种实现)
+├── compaction/      # 阈值判断 + Summarizer 接口(压缩改为 archive-first)
 ├── prompts/         # 系统提示词组装 + AGENTS.md/CLAUDE.md 祖先链发现
 ├── commands/        # 斜杠命令规格表(单一来源)+ 解析
 ├── hooks/           # Pre/PostToolUse:TS 函数 + 可选 shell 命令(退出码协议)
 ├── subagent/        # spawnSubagent:受限工具子集、独立会话、禁递归
-└── cli/             # REPL、流式渲染(安全边界)、权限 y/N、命令分发
+└── cli/             # REPL、流式渲染(安全边界)、权限 y/N、handoff 卡片、步骤时间线
 ```
+
+**新增层的铁律**:`governance/ memory/ pipeline/ trace/` 的实现**不得被 `core/` import**。core 只认 `core/ports.ts` 里的接口,实现由宿主(engine/cli)注入。否则「内核纯净」当场破产,loop 的全量 mock 测试也就没法写了。
 
 ---
 
-## 4. 核心架构铁律(违反即返工)
+## 5. 核心铁律(违反即返工)
 
-1. **内核纯净**:`core/loop.ts` 不 import 任何 HTTP/终端/文件系统模块。它只依赖注入进来的接口(`ModelClient`/`ToolRegistry`/`PermissionPolicy`/`PermissionPrompter`),UI 副作用只通过 `onEvent` 回调流出。这是整个架构的第一原则——回报是:loop 可以用 mock 模型做全量单元测试,同一个循环同时服务交互模式与 JSON 输出模式。
-2. **事件流单一表达**:模型产出统一为 `AgentEvent` 联合类型,渲染层订阅事件而非轮询;文本增量渲染与结构化消息重组都消费同一个事件流。
+1. **内核纯净**:`core/loop.ts` 不 import 任何 HTTP/终端/文件系统模块。它只依赖注入进来的接口(`ModelClient`/`ToolRegistry`/`PermissionPolicy`/`PermissionPrompter`/`Gate`/`TraceSink`/`CheckpointStore`/`MemoryStore`),UI 副作用只通过 `onEvent` 回调流出。回报:loop 可以用 mock 做全量单元测试,同一个循环同时服务交互模式与 JSON 输出模式。
+2. **事件流单一表达**:模型产出统一为 `AgentEvent` 联合类型,渲染层订阅事件而非轮询;文本增量渲染与结构化消息重组消费同一个事件流。
 3. **工具 schema 单一来源**:zod schema 同时生成 API 的 JSON Schema、运行时校验和 TS 类型。禁止手写两份。
 4. **权限是纯函数**:authorize 只做偏序比较 + 可选 prompter,无 IO、无状态,表格驱动测试全覆盖。
-5. **会话可恢复优先**:usage 内嵌在每条 assistant 消息上持久化;恢复会话时从消息重建 UsageTracker——这保证 auto-compact 阈值跨会话仍然正确(claw-code 验证过的关键技巧)。
-6. **保守默认**:未注册工具的所需权限默认最高档;会话加载严格校验(未知字段/角色一律报错);写盘一律 tmp+rename 原子替换。
+5. **会话可恢复优先**:usage 内嵌在每条 assistant 消息上持久化;恢复会话时从消息重建 UsageTracker——保证 auto-compact 阈值跨会话仍然正确。
+6. **保守默认**:未注册/未声明敏感度的工具默认最高档;会话加载严格校验(未知字段/角色一律报错);写盘一律 tmp+rename 原子替换。
 7. **fail-honest**:沙箱/网络/工具降级时,如实返回结构化的降级原因(如 `fallbackReason`),不假装成功。
 8. **子代理禁递归**:所有子代理的工具子集一律剔除 Agent 工具本身;轮数上限(32);独立会话;结果以 tool_result 回到主循环。
 9. **命令单一来源**:斜杠命令的名称/参数/帮助文本/补全候选全部从一张规格表生成。
-10. **行为变更必带测试**:改 loop/权限/持久化,先写或改测试;`typecheck && lint && test` 全绿才算完成。
+10. **行为变更必带测试**:改 loop/权限/持久化/压缩/流水线,先写或改测试;`typecheck && lint && test` 全绿才算完成。
+11. **归档先于遗忘(R2)**:任何 `messages` 的结构性收缩,前置条件必须是归档成功;压缩失败宁可这轮不压。
+12. **门在代码里,不在提示词里(R1)**:提示词里的"不要做 X"是给模型的建议,不是约束;约束必须是 gate 的一个分支 + 一条测试。
+13. **断点即状态(R4)**:凡是"下次还要接着干"的东西,必须能序列化、能原子写、能在重启后读回来。
+14. **不确定就降级为提问(R2)**:`UNKNOWN` 是合法答案,"大概/应该"不是。查过记忆、查过文件仍不确定,就带证据去问用户,并把它记进决策记录。
+15. **复用先于新建(R3)**:动手写新东西前先问"本地有没有 skill / 工具 / 第三方 CLI 能直接干";没有要留下理由,不能默默重造。
 
 ---
 
-## 5. 核心接口契约(实现时照此签名,可微调不可换语义)
+## 6. 核心接口契约(实现时照此签名,可微调不可换语义)
 
-### 5.1 事件与消息
+### 6.1 事件与消息
 
 ```ts
 // src/core/types.ts
@@ -105,12 +169,22 @@ export type TokenUsage = {
 
 export type AgentEvent =
   | { type: "text_delta"; text: string }
+  | { type: "thinking_delta"; text: string; stepId?: string }   // v2:思考归属步骤
+  | { type: "signature_delta"; signature: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
+  | { type: "tool_result"; toolUseId: string; name: string; isError: boolean; durationMs: number; preview?: string }
   | { type: "usage"; usage: TokenUsage }
-  | { type: "message_stop" };
+  | { type: "message_stop" }
+  // v2 治理事件
+  | { type: "phase"; phase: Phase; stepId?: string }
+  | { type: "step"; stepId: string; status: StepStatus; note?: string }
+  | { type: "handoff"; stepId?: string; handoff: Handoff }
+  | { type: "checkpoint"; turnId: string; path: string }
+  | { type: "escalate"; question: string; evidence: string[] };
 
 export type ContentBlock =
   | { type: "text"; text: string }
+  | { type: "thinking"; text: string; signature?: string }
   | { type: "tool_use"; id: string; name: string; input: unknown }
   | { type: "tool_result"; toolUseId: string; output: string; isError: boolean };
 
@@ -119,9 +193,22 @@ export type AgentMessage = {
   content: ContentBlock[];
   usage?: TokenUsage;          // ★ 内嵌,恢复会话的根据
 };
+
+export type TurnSummary = {
+  turnId: string;
+  iterations: number;
+  usage: TokenUsage;
+  autoCompacted: boolean;
+  phases: Phase[];             // v2:本轮实际走过的阶段(留痕,便于断言)
+  steps: { done: number; failed: number; suspended: number; skipped: number };
+  verdict?: TurnVerdict;       // v2:与原始诉求的比对结果
+  stoppedReason?: "max_turns" | "paused" | "cancelled";
+};
 ```
 
-### 5.2 模型客户端
+**事件纪律**:凡是"用户需要看见状态"的东西,都要有事件;凡是"重启后还要用"的东西,都要有落盘。只 emit 不落盘 = 事后不可查;只落盘不 emit = 用户看不见。
+
+### 6.2 模型客户端
 
 ```ts
 // src/model/types.ts
@@ -131,157 +218,428 @@ export interface ModelRequest {
   tools: Array<{ name: string; description: string; inputSchema: object }>;
   maxTokens: number;
 }
-
 export interface ModelClient {
   /** 返回事件流;必须在结尾产出 message_stop,否则视为传输错误 */
   stream(req: ModelRequest): AsyncIterable<AgentEvent>;
 }
 ```
 
-Anthropic 适配要点:`client.messages.stream()` 逐事件转发 text_delta 给 UI;`await stream.finalMessage()` 取完整块,从中产出 `tool_use`/`usage`/`message_stop`。这个"流式给眼睛、终态给逻辑"的双轨模式简单且正确,先这样写。
+Anthropic 适配要点:`client.messages.stream()` 逐事件转发 text_delta 给 UI;`await stream.finalMessage()` 取完整块,产出 `tool_use`/`usage`/`message_stop`。「流式给眼睛、终态给逻辑」双轨先这样写。Mock 客户端 `new MockModelClient([...脚本])` 必须 M0 就有——loop 的全部测试都靠它,不碰网络。
 
-Mock 客户端:`new MockModelClient([{ toolUse: {...} }, { text: "done" }])`,按脚本逐轮产出——**loop 的全部测试都靠它,不碰网络**。
-
-### 5.3 工具
+### 6.3 工具(含敏感度与 handoff)
 
 ```ts
 // src/tools/types.ts
-import type { z } from "zod";
-
 export type ToolContext = { cwd: string; signal?: AbortSignal; env: Record<string, string> };
 
+/** 敏感度:决定这个动作能不能由模型按下按钮 */
+export type Sensitivity = "reversible" | "sensitive" | "irreversible";
+
 export type ToolResult = {
-  output: string;                    // 给模型看(通常 JSON.stringify 的结构化输出)
+  output: string;
   isError?: boolean;
-  meta?: Record<string, unknown>;    // 给 UI/审计,不进模型上下文
+  meta?: Record<string, unknown>;
+  handoff?: Handoff;          // ★ v2:本动作不由我执行,交给用户
 };
 
 export interface ToolSpec<S extends z.ZodType = z.ZodType> {
   name: string;
-  description: string;               // 写给模型:何时用/何时不用/输出格式
+  description: string;
   schema: S;
   requiredPermission: PermissionMode;
+  sensitivity?: Sensitivity;  // 缺省按 "sensitive" 处理(保守)
   execute(input: z.infer<S>, ctx: ToolContext): Promise<ToolResult>;
-}
-
-export class ToolRegistry {
-  register(spec: ToolSpec): void;
-  definitions(allowed?: Set<string>): Array<{ name: string; description: string; inputSchema: object }>;
-  async execute(name: string, rawInput: string, ctx: ToolContext): Promise<ToolResult>; // JSON.parse + schema 校验 + 白名单
 }
 ```
 
-**新工具检查单**:① zod schema + 描述含正反例;② `requiredPermission` 标对(纯读=readonly,写工作区=workspaceWrite,进程/网络/越界=dangerFullAccess);③ 超时与中断(signal);④ 错误返回结构化 `isError` 结果而非 throw;⑤ 输出截断保护(长 stdout 截断并注明"已截断");⑥ registry 注册 + 单测;⑦ 若权限收窄模式下应被拦,补一条 authorize 测试。
+**敏感度分级参考**(写进每个工具的 `sensitivity`,不要靠名字猜):
 
-### 5.4 权限
+| 级别 | 典型动作 | 裁决 |
+|---|---|---|
+| `reversible` | 读文件、glob/grep、web 只读、todo 查 | 模式允许即执行 |
+| `sensitive` | 工作区内写/改、装依赖、git add/commit、调外部 API 有副作用 | 进询问门,摘要给全文 |
+| `irreversible` | 删除、`rm -rf`、`git push --force`/`reset --hard`、`curl \| bash`、数据库写、生产部署、对外发消息、覆盖未备份文件 | **默认 handoff 给用户执行**,或双重确认 |
+
+**新工具检查单**:① zod schema + 描述含正反例;② `requiredPermission` 与 `sensitivity` 都标对;③ 超时与中断(signal);④ 错误返回结构化 `isError` 而非 throw;⑤ 输出截断保护(注明"已截断");⑥ registry 注册 + 单测;⑦ 若权限收窄模式下应被拦,补一条 authorize 测试;⑧ 若属 irreversible,补一条"必须 handoff"的测试。
+
+### 6.4 权限与门禁(R1)
+
+保留 v1 的偏序与纯函数骨架,在其前面加一层 **Gate**:
 
 ```ts
-// src/permissions/types.ts
+// src/permissions/types.ts(不变)
 export const PERMISSION_ORDER = { readonly: 1, workspaceWrite: 2, dangerFullAccess: 3, prompt: 4, allow: 5 } as const;
 export type PermissionMode = keyof typeof PERMISSION_ORDER;
 
-export type PermissionRequest = { tool: string; inputSummary: string; required: PermissionMode; active: PermissionMode };
-export type PrompterDecision = { decision: "allow" } | { decision: "deny"; reason: string };
-export interface PermissionPrompter { decide(req: PermissionRequest): Promise<PrompterDecision>; }
+// src/governance/types.ts(★ v2)
+export interface Handoff {
+  command: string;     // 完整可复制,不截断
+  cwd: string;
+  why: string;         // 为什么必须你来执行
+  expected: string;    // 跑完应该看到什么(便于用户回报)
+  risk: Sensitivity;
+}
 
-// src/permissions/policy.ts —— 纯函数
-export function authorize(policy: { mode: PermissionMode; requiredFor(t: string): PermissionMode },
-  tool: string, prompter?: PermissionPrompter): Promise<PermissionDecision>;
+export interface AutoModeGrant {
+  scope: "turn" | "session" | "tool";
+  tools?: string[];            // 限定放行的工具集;空 = 全部
+  expiresAt?: string;          // 到期自动降级,默认 15 分钟
+  grantedBy: "ui-confirm";     // 只允许 UI 二次确认产生,不接受斜杠命令/模型
+  reason: string;
+}
+
+export type GateVerdict =
+  | { action: "run" }
+  | { action: "ask"; request: PermissionRequest }
+  | { action: "handoff"; handoff: Handoff }
+  | { action: "deny"; reason: string };
+
+export interface Gate {
+  /** 纯函数:模式 + 授权 + 工具敏感度 + 命令内容 → 放行/询问/移交/拒绝 */
+  judge(input: { tool: string; input: unknown; sensitivity: Sensitivity }): GateVerdict;
+}
+
+export interface AuditSink {
+  record(event: {
+    ts: string; kind: "permission" | "grant" | "handoff" | "tool" | "mode";
+    tool?: string; sensitivity?: Sensitivity; decision?: string;
+    mode?: PermissionMode; stepId?: string; inputDigest?: string;
+  }): Promise<void>;
+}
 ```
 
-判定语义(与 claw-code 一致,必须完整保留):`active === "allow" || ORDER[active] >= ORDER[required]` → 放行;`active === "prompt"` 或 `workspaceWrite` 遇 `dangerFullAccess` 需求 → 问 prompter(无 prompter = 拒绝);其余直接拒绝且不提示。`requiredFor` 对未注册工具返回 `dangerFullAccess`(保守默认)。
+**判定语义(必须在 `judge` 里固定,不靠提示词)**:
 
-### 5.5 主循环
+1. `irreversible` → 无有效 grant 时**一律 handoff**;有 grant 时仍要求一次确认(不可完全静默)。
+2. `sensitive` → 无 grant 时进询问门;有覆盖该工具的 grant 时放行并记审计。
+3. `reversible` → 按偏序比较放行/拒绝。
+4. `allow` 模式**不再是"跳过一切"**,而是"只在有效 grant 范围内跳过询问";无 grant 的 `allow` 等价于 `prompt`。
+5. 拒绝记忆:同一回合内被拒绝的同一 `(tool, inputDigest)` 再次调用 → 直接 deny,不再弹窗。
+6. 询问门必须展示**完整内容**:长文本折叠成可展开块,不能截断成 200 字符摘要。
+7. 模式切换与 grant 授予/回收,写 `audit/YYYY-MM.jsonl`。
+
+**开启全自动的唯一入口**:UI 上的"开启完整访问"→ 二次确认对话框(列出将放行的工具与风险 + 默认 15 分钟到期)→ 产生 `AutoModeGrant` → 引擎收到 grant 才切换到 `allow`。斜杠命令 `/permissions allow` 只能**唤起这个对话框**,不能直接写模式。
+
+### 6.5 主循环(七阶段编排)
 
 ```ts
 // src/core/loop.ts
 export interface TurnDeps {
-  model: ModelClient;
+  model: ModelClient; modelId: string; system: string; maxTokens: number;
   tools: ToolRegistry;
   permissions: PermissionPolicy;
   usage: UsageTracker;
+  context: ToolContext;
   prompter?: PermissionPrompter;
-  hooks?: HookRunner;                       // 可缺省
-  onEvent?: (e: AgentEvent) => void;        // ★ UI 副作用唯一出口
-  maxTurns?: number;                        // 默认 Number.MAX_SAFE_INTEGER;子代理 32
-  autoCompact?: CompactionConfig;           // 默认阈值 150_000 累计 input tokens
+  hooks?: HookRunner;
+  gate: Gate;                    // ★ v2
+  memory: MemoryStore;           // ★ v2
+  checkpoint: CheckpointStore;   // ★ v2
+  trace: TraceSink;              // ★ v2
+  onEvent?: (e: AgentEvent) => void;
+  maxTurns?: number;             // 默认 Number.MAX_SAFE_INTEGER;子代理 32
+  autoCompact?: CompactionConfig;
 }
 
 export async function runTurn(session: Session, userInput: string, deps: TurnDeps): Promise<TurnSummary>;
 ```
 
-循环体逻辑(照抄语义):push 用户消息 → 事件流(逐个 `onEvent` 透传)→ `buildAssistantMessage`(**没收到 message_stop 必须抛错**;usage 记入 tracker 并内嵌到消息)→ 无 tool_use 则结束 → 否则对每个 tool_use 依次:authorize → deny 时产出 isError tool_result;allow 时 pre-hook → 执行 → post-hook(可把结果改判 isError)→ push tool_result → 下一轮迭代 → 结束后 `maybeAutoCompact()` → 返回 `TurnSummary { iterations, usage, autoCompacted }`。
+循环体语义:进 `ingest` 生成 brief(有阻塞性歧义先问)→ `plan` 出步骤 → 逐阶段推进;`act` 阶段每个 tool_use 依次 `gate.judge` → `handoff`/`deny` 产出结构化 tool_result;`run` 时 pre-hook → 执行 → post-hook → push tool_result;每次阶段/步骤变化都 `trace.record` + `checkpoint.save`(节流:步骤边界必写,步骤内可按 N 秒写)→ 每步过 `verify-step` → 全部完成后 `verify-turn` → `maybeAutoCompact()`。
 
-### 5.6 会话 / 压缩 / 系统提示词
+### 6.6 会话 / 压缩 / 系统提示词(压缩改为 archive-first)
 
 - **Session**:`save()` 原子写(tmp+rename);`load()` 严格校验,带 `version` 字段留迁移余地;文件放 `~/.<产品名>/sessions/<ts>.json`。
-- **Compaction**:接口化 `Summarizer { summarize(messages): Promise<string> }`,两个实现:`HeuristicSummarizer`(零成本:保留最近 N=4 条,旧消息压成 Scope/最近用户请求/涉及文件/时间线)与 `ModelSummarizer`(用同一个 ModelClient 配廉价 prompt 生成摘要,个人 agent 推荐默认这个,启发式做降级)。压缩产物是一条 system 续接消息("本会话被压缩继续…")。**两个阈值条件(消息数 & token)都满足才压**,防止小会话被误压。
-- **Prompts**:静态节(身份/任务规范/安全注意)→ `__DYNAMIC_BOUNDARY__` → 动态节(OS/cwd/日期/git 快照/AGENTS.md 或 CLAUDE.md 内容/已加载工具清单)。指令文件发现:从 cwd 沿祖先链向上收集 `AGENTS.md`、`CLAUDE.md`,根优先,内容 hash 去重,单文件截断 4000 字符、总量 12000。
+- **Compaction**:接口化 `Summarizer { summarize(messages, segment): Promise<string> }`。**顺序不可换**:
 
-### 5.7 子代理 / Hook / MCP
+```ts
+// 1) 先归档:原文无损落盘,拿到 segment(含 id / range / sha256)
+const segment = await memory.archive(session.id, session.messages.slice(0, boundary), 0, boundary);
+// 2) 再摘要:摘要首行必须携带指针
+const summary = await summarizer.summarize(old, segment);
+// 3) 最后原子替换;前两步任一抛错 → 整轮跳过压缩,上下文不动
+session.messages = [{ role: "system", content: [{ type: "text", text: continueHeader(segment, summary) }] }, ...kept];
+```
 
-- **子代理**:`spawnSubagent({ prompt, allowedTools, maxTurns=32, model })` → 新 Session + 主循环复用(直接调 `runTurn`,传裁剪过的 ToolRegistry)。`allowedTools` 一律剔除 `"agent"`。实现两档:同步 await(简单)与后台作业+manifest 文件(后期)。
-- **Hook**:接口 `HookRunner.runPre(name, input)` / `runPost(name, input, result)`。两类实现:TS 函数注册;外部 shell 命令(stdin 传 JSON payload,**退出码 0=放行 / 2=拒绝 / 其他=警告**,对齐 claude-code 协议)。
-- **MCP**(M5 之后):仅做 stdio transport,`@modelcontextprotocol/sdk` 客户端;工具名限定为 `mcp__<server>__<tool>`;启动失败/握手失败记为显式 unsupported,不崩溃。
+  **两个阈值条件(消息数 & token)都满足才压**,防止小会话被误压;切点只落"纯文本 user 消息",保证保留侧对 API 仍是合法前缀。
+- **摘要正文分节**(缺节即为不合格摘要):`目标` / `已决事项与理由` / `涉及文件与改动` / `未完成与下一步` / `明确未验证(UNKNOWN)`。
+- **Prompts**:静态节(身份/任务规范/安全注意)→ `__DYNAMIC_BOUNDARY__` → 动态节(OS/cwd/日期/git 快照/AGENTS.md 或 CLAUDE.md 内容/已加载工具清单/**记忆索引摘要**)。指令文件发现:从 cwd 沿祖先链向上收集 `AGENTS.md`、`CLAUDE.md`,根优先,内容 hash 去重,单文件截断 4000 字符、总量 12000。
+- **系统提示词里必须写死的三条**:① 不确定先回查记忆再回答;② 敏感动作走 handoff 不要自己跑;③ 声明完成前必须对照原始诉求核对,`unverified` 要明说。
+
+### 6.7 记忆层(R2)
+
+```ts
+// src/memory/types.ts
+export interface ArchiveSegment {
+  id: string;                    // `${sessionId}#${seq}`(seq 4 位,便于人读)
+  sessionId: string;
+  seq: number;
+  messageRange: [number, number];
+  sha256: string;
+  createdAt: string;
+  topic: string;                 // 一句话主题,进 INDEX.md
+  rawPath: string;               // memory/<sessionId>/0001-full.json
+  summaryPath: string;           // memory/<sessionId>/0001-summary.md
+}
+
+export interface MemoryHit {
+  segmentId: string;
+  range: [number, number];
+  score: number;
+  snippet: string;
+}
+
+export interface MemoryStore {
+  archive(sessionId: string, messages: AgentMessage[], from: number, to: number): Promise<ArchiveSegment>;
+  index(): Promise<ArchiveSegment[]>;
+  search(query: string, opts?: { limit?: number; sessionId?: string }): Promise<MemoryHit[]>;
+  read(segmentId: string, range?: [number, number]): Promise<AgentMessage[]>;
+}
+```
+
+- 检索是**关键词 + 子串**起步即可(个人 agent 不需要向量库),`limit` 默认 5、单条 snippet ≤ 400 字符——回查本身不能把上下文再撑爆。
+- `memory_read` 必须截断(单次 ≤ 30000 字符)并标注;取回的内容进上下文时附 `[来自记忆段 0003 · messages[40..118]]`。
+- **反幻觉阶梯(写进 system prompt + 代码留痕)**:
+
+| 级 | 动作 | 留痕 |
+|---|---|---|
+| 1 | 当前上下文里找 | — |
+| 2 | 读压缩摘要(带指针) | — |
+| 3 | `memory_search` → `memory_read` 回查原文 | `evidence: segment 0003` |
+| 4 | 读文件 / git / 工具实测交叉验证 | `evidence: 工具调用 id` |
+| 5 | 仍不确定 → `escalate`(问题 + 已查证据 + 候选答案) | 用户裁决写入决策记录 |
+
+第 5 级是**兜底**,不是退路:能查而不查直接问用户,视为偷懒;查完了还装懂,视为幻觉。
+
+### 6.8 执行流水线(R3)
+
+```ts
+// src/pipeline/types.ts
+export type Phase = "ingest" | "plan" | "locate" | "capability" | "act" | "verify-step" | "verify-turn";
+export type StepStatus = "pending" | "running" | "waiting-user" | "done" | "failed" | "suspended" | "skipped";
+
+export interface TaskBrief {
+  goal: string;
+  constraints: string[];
+  inputs: Array<{ kind: "path" | "url" | "text" | "attachment"; value: string }>;
+  acceptance: string[];        // 从用户 message 提炼,后面 verify-turn 逐条对
+  ambiguities: string[];       // 非空且阻塞 → 先问,不猜
+}
+
+export interface PlanStep {
+  id: string;                  // "s1".."sN"
+  title: string;
+  intent: string;              // 这步要达成什么
+  doneWhen: string[];          // 可逐条核对的验收条件,非空
+  inputs: string[];
+  risk: Sensitivity;
+  status: StepStatus;
+  reused?: string;             // 复用的 skill / 工具 / CLI
+  suspended?: { reason: "input_not_found" | "blocked_by_user"; candidates: LocateCandidate[] };
+  evidence: string[];          // 工具调用 id / 文件行号 / 校验输出
+}
+
+export interface TurnPlan {
+  turnId: string; brief: TaskBrief; steps: PlanStep[];
+  phase: Phase; currentStepId?: string;
+}
+```
+
+| 阶段 | 输入 | 输出 | 硬性检查 | 失败处理 |
+|---|---|---|---|---|
+| ingest | 用户 message + 附件 | `TaskBrief` | `acceptance` 非空;阻塞性歧义 ≤3 问 | 歧义阻塞 → 只问不做 |
+| plan | brief | `steps[]` | 每步 `doneWhen` 非空;步骤 ≤12 | 超 12 步 → 合轮,不硬塞 |
+| locate | 每步 `inputs` | `LocateResult` 或 `suspended` | 4 级 fallback 不许跳级;候选与分数必须留痕 | 全未命中 → `suspended`,**继续下一步** |
+| capability | 待做的编辑/执行 | `reused` 或"无可复用"理由 | 顺序:本地 skill → 已注册工具 → 延迟工具 → MCP → 外部 CLI(`which`) | 探测失败 ≠ 阻断,记录后可自建 |
+| act | 步骤意图 | 工具调用 + 产出 | 每次写/执行过 §6.4 gate;改动最小化 | handoff / deny → 转 `waiting-user` |
+| verify-step | 本步产出 | 通过 / 不通过 | ① 语法/类型 ② `doneWhen` 逐条 | 修复 ≤2 轮 → `escalate` |
+| verify-turn | 全部步骤 | `TurnVerdict` | `acceptance` 逐条比对 | 有 `unverified` → 明说,不许宣称完成 |
+
+**locate 的 4 级 fallback(固定策略,不许用"全盘 grep"代替定位)**:
+
+```ts
+export interface LocateCandidate { path: string; score: number; why: string }
+export interface LocateResult { found: boolean; path?: string; level: 1 | 2 | 3 | 4; candidates: LocateCandidate[] }
+```
+
+1. 用户显式给出的路径/附件 → 直接读(不存在则记一条 `missing` 候选,进第 2 级)。
+2. 扫**最外层目录**(深度 1),按"命名相似度"给候选打分,命中即递归进入找目标文件。
+   相似度 = token 交集 0.6 + 编辑距离 0.3 + 同义词表 0.1;`score ≥ 0.5` 才算候选,取 top 3 依次试。
+3. 仍未命中 → 扩到 cwd 全树 + `memory.search` 里的历史提及路径。
+4. 全未命中 → `status = "suspended"`,写 `candidates` 全量报告;**继续执行下一步骤**。后续任一步骤的描述命中了该挂起项 → `resolveSuspended(stepId, path)` 直接引用执行(记为 `reused`)。
+
+**verify-step 的语言相关校验**(选最小可用集,不要为此引入重型依赖):TS/JS → `tsc --noEmit` / `node --check` / `eslint`;JSON → `JSON.parse`;Python → `python -m py_compile`;Markdown/配置 → 结构规则(必填节、frontmatter 可解析)。校验命令本身走 `reversible` 工具。
+
+**verify-turn**:
+
+```ts
+export interface TurnVerdict {
+  done: string[];        // 对上了的 acceptance
+  missing: string[];     // 完全没做的
+  deviations: string[];  // 做了但和诉求不一致
+  unverified: string[];  // 声称做了但无证据
+}
+```
+
+### 6.9 追踪 / 断点 / 中断语义(R4)
+
+```ts
+// src/trace/types.ts
+export interface TraceEvent {
+  seq: number; ts: string; sessionId: string; turnId: string;
+  phase: Phase; stepId?: string;
+  kind: "phase" | "step" | "tool" | "gate" | "handoff" | "memory" | "verify" | "thinking";
+  status?: StepStatus;
+  payload?: unknown;      // 结构化,不许塞整段 tool 输出
+}
+
+export interface Checkpoint {
+  version: 1;
+  sessionId: string; turnId: string;
+  phase: Phase; stepId?: string;
+  messagesLength: number;              // 恢复对齐:必须是当前 messages 的前缀长度
+  planHash: string;                    // plan 结构 hash,防"计划换了还续跑"
+  partial?: { stepId: string; text: string };   // 暂停时的半截产出
+  createdAt: string;
+}
+
+export type InterruptMode = "pause" | "cancel" | "discard";
+
+// AgentEngine 接口变化
+abort(mode?: InterruptMode): void;              // 默认 "pause"
+resumeFromCheckpoint(): Promise<TurnSummary>;   // 从最近断点继续
+listCheckpoints(): Promise<Checkpoint[]>;
+```
+
+- **pause(默认)**:置 abort 标记 → 在下一个安全边界(两次工具调用之间)停下 → 写 checkpoint + `partial` → 步骤置 `waiting-user` → 半截文本标 `partial: true` 保留但不再流式。用户说"继续" → `resumeFromCheckpoint()`。
+- **cancel**:标 `abandoned`,保留全部证据与 trace,不自动续跑(用户仍可手动 resume)。
+- **discard**:v1 行为(丢弃半截内容),**仅在用户显式要求时使用**。
+- 恢复校验:① `planHash` 一致;② `messagesLength` 是当前消息数组的合法前缀;③ 不满足 → 拒绝自动续跑,输出差异让用户选"从断点重跑 / 从当前上下文继续 / 放弃"。
+- 重跑幂等:`done` 跳过;`running` 重跑前若该步含 `irreversible` 动作,必须用户确认。
 
 ---
 
-## 6. 里程碑开发顺序(严格串行,每个都有验收)
+## 7. 落盘格式
+
+```
+~/.sigma/
+├── config.json / credentials.json / todos.json / mcp.json      # v1
+├── sessions/<sessionId>.json                                   # v1:当前上下文(压缩后的活体)
+├── memory/                                                     # ★ R2
+│   ├── index.json                  # 机器索引:segment 列表
+│   ├── INDEX.md                    # 人读目录(也喂给模型)
+│   └── <sessionId>/
+│       ├── 0001-full.json          # 原始消息,无损,只追加不改写
+│       └── 0001-summary.md         # 摘要,首行带指针
+├── traces/<sessionId>.jsonl        # ★ R4:append-only
+├── checkpoints/<sessionId>.json    # ★ R4:原子写
+└── audit/2026-12.jsonl             # ★ R1:append-only
+```
+
+`0001-summary.md` 首行格式(必须能被正则解析):
+
+```
+archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
+```
+
+`checkpoints/<sessionId>.json` 示例:
+
+```json
+{
+  "version": 1,
+  "sessionId": "…",
+  "turnId": "t-7",
+  "phase": "act",
+  "stepId": "s3",
+  "messagesLength": 42,
+  "planHash": "b31c…",
+  "partial": { "stepId": "s3", "text": "正在改 src/agent/engine.ts 的…" },
+  "createdAt": "2026-12-14T08:31:02.113Z"
+}
+```
+
+**写入纪律**:trace / audit 用 append(带 `seq`,崩溃时最多丢最后一行);checkpoint / session / memory 用 tmp+rename(Windows 上按 v1 的退避重试 + copy 兜底)。
+
+---
+
+## 8. 里程碑开发顺序(严格串行,每个都有验收)
 
 | 里程碑 | 内容 | 验收标准 |
 |---|---|---|
-| **M0 骨架** | 目录 + 全部核心类型 + MockModelClient + loop 骨架 + 1 个 fake 工具 | mock 驱动的 loop 测试绿:纯文本轮、单工具轮、多轮工具链、缺 message_stop 报错、权限拒绝路径 |
-| **M1 真模型 + 3 工具** | anthropic.ts、read_file/write_file/bash、REPL(readline + 流式打印) | 真实 API 完成一轮"读文件→总结";Ctrl-C 可中断;流式文本可见 |
+| **M0 骨架** | 目录 + 核心类型 + MockModelClient + loop 骨架 + 1 个 fake 工具 | mock 驱动 loop 测试绿:纯文本轮、单工具轮、多轮工具链、缺 message_stop 报错、权限拒绝路径 |
+| **M1 真模型 + 3 工具** | anthropic.ts、read_file/write_file/bash、REPL | 真实 API 完成一轮"读文件→总结";Ctrl-C 可中断;流式文本可见 |
 | **M2 会话** | Session 持久化/恢复、UsageTracker、`/cost`、`/resume` | 退出重进恢复后:消息完整、`/cost` 数字延续、下一轮正常 |
-| **M3 权限 + 命令** | 权限三档 + y/N prompter + 命令规格表 + `/help /model /permissions /clear` | workspaceWrite 模式下 bash 触发 y/N;拒绝时模型收到 isError 结果且能改道 |
-| **M4 上下文** | compaction(两种 Summarizer)+ 系统提示词组装(指令文件发现+git 快照)+ edit_file/glob/grep | 造一条超阈值会话验证自动压缩;新目录启动能读到上级 AGENTS.md |
-| **M5 扩展工具** | web_fetch(强制 https Upgrade 非 localhost)/web_search/todo/node REPL | 每工具独立单测(本地 http 测试服务器,不碰外网) |
-| **M6 深化** | 子代理、hooks、MCP stdio、工具延迟加载(ToolSearch 风格关键词检索)、渲染安全边界 | 子代理无 agent 工具且 32 轮封顶;hook 退出码 2 能拦截工具 |
+| **M3 权限 + 命令** | 权限三档 + y/N prompter + 命令规格表 | workspaceWrite 下 bash 触发 y/N;拒绝时模型收到 isError 并能改道 |
+| **M4 上下文** | compaction + 系统提示词组装 + edit_file/glob/grep | 造超阈值会话验证自动压缩;新目录启动能读到上级 AGENTS.md |
+| **M5 扩展工具** | web_fetch/web_search/todo/node REPL | 每工具独立单测(本地测试服务器,不碰外网) |
+| **M6 深化** | 子代理、hooks、MCP stdio、tool_search、渲染安全边界 | 子代理无 agent 工具且 32 轮封顶;hook 退出码 2 能拦截工具 |
+| **G1 边界门禁** | `sensitivity` 分级 + `Gate` + `Handoff` + `AutoModeGrant` + `AuditSink` | ① `/permissions allow` 不再直接生效,只唤起确认框 ② `rm -rf`/`git push --force` 类命令产出 handoff 而非执行 ③ 拒绝后同回合重发同命令不再弹窗 ④ audit jsonl 有对应记录 |
+| **G2 记忆归档** | archive-first 压缩 + `memory/` 目录 + index + `memory_search`/`memory_read` | ① 触发压缩后 `0001-full.json` 存在且能还原原文 ② 摘要首行指针可解析 ③ 压缩故意写盘失败 → 本轮不压缩,上下文不变 ④ 删掉摘要仍能用 search 定位 |
+| **G3 流水线 + 断点** | 七阶段状态机 + `TurnPlan` + locate 4 级 + capability 探测 + checkpoint/trace | ① 任务中途 kill 进程 → 重启 resume 从断点续,不重复已完成步骤 ② locate 未命中 → `suspended` 且后续步骤能引用 ③ 有"复用/无可复用"证据 ④ trace 能重建出完整步骤时间线 |
+| **G4 校验 + 反幻觉** | verify-step/verify-turn + 反幻觉阶梯 + UI 步骤时间线 | ① 语法错误能被 verify-step 拦住 ② verify-turn 产出 `unverified` 且回答不再宣称完成 ③ 构造"已被压掉的事实",模型先 memory_search 再答 ④ 查完仍不确定时发 escalate 而非编造 |
 
 每个里程碑收尾:更新本 skill 文末「已确定的用户决策」+ 跑 `typecheck && lint && test` + 一个真实场景 smoke。
 
 ---
 
-## 7. 避坑清单(每条都是真实踩过的坑)
+## 9. 避坑清单(每条都是真实踩过的坑)
 
 1. **流式渲染安全边界**:文本增量不能逐字符直接渲染 markdown——缓冲到空行或闭合的 ``` 围栏后再 flush,否则半截表格/代码块渲染成乱码。
-2. **流式 tool input 的空 `{}`**:流式协议里 ContentBlockStart 可能带空对象占位、真实参数随后经 JSON 增量到达——不要把占位 `{}` 当成最终参数(官方 SDK 的 finalMessage 模式可绕开,但仍要知道这件事)。
+2. **流式 tool input 的空 `{}`**:流式协议里 ContentBlockStart 可能带空对象占位、真实参数随后经 JSON 增量到达——不要把占位 `{}` 当成最终参数。
 3. **缺 message_stop**:流中断却无 stop 事件时必须显式报错重试,不能静默把半截 assistant 消息入库。
-4. **token 估算**:阈值判断用 `字符数/4` 估算足够;但成本展示要用真实 usage。两者别混用。
+4. **token 估算**:阈值判断用 `字符数/4` 估算足够;成本展示要用真实 usage。两者别混用。
 5. **严格加载**:会话 JSON 加载必须校验 role/block 类型,坏文件报错而不是静默丢弃——静默丢弃会在 resume 时产生 API 400。
-6. **Windows 子进程**:spawn bash 类命令注意 `shell` 选项与路径分隔;超时用 kill + `interrupted:true` 结构化返回,不要让进程挂死。
+6. **Windows 子进程**:spawn bash 类命令注意 `shell` 选项与路径分隔;超时用 kill 整树 + `interrupted:true` 结构化返回。
 7. **长输出截断**:bash/grep 结果超长必须截断(如 30000 字符)并注明;否则下一轮请求直接爆上下文。
 8. **密钥卫生**:credentials 与环境变量永不写入 session 文件与日志;日志输出前 redact。
 9. **原子写**:任何 JSON 落盘走 tmp+rename;直接 overwrite 在崩溃时会留半个文件,而坏会话文件会让 resume 全废。
-10. **不要过早抽象 provider**:先把 Anthropic 写好,`ModelClient` 接口留好就行;多 provider 是伪需求,接口存在是为 mock 测试与子代理复用。
+10. **不要过早抽象 provider**:先把 Anthropic 写好,`ModelClient` 接口留好就行;多 provider 是伪需求。
+11. **压缩不归档 = 不可逆失忆**:`messages = [摘要, ...kept]` 之后若先落盘再归档,原文就没了。顺序错了等于没做。
+12. **摘要不带指针 = 索引无从建立**:自由文本摘要再漂亮也查不回去;首行指针是硬要求,别当装饰。
+13. **用提示词约束危险操作 = 没约束**:模型会被用户话术绕过,或者自己判断"这次应该没事"。门必须在代码里。
+14. **自动模式做成一键切换 = 一次误点全线放行**:下拉框、斜杠命令都不能直接写 `allow`;必须二次确认 + 作用域 + 到期。
+15. **中断就丢弃半截 = 长任务等于不可用**:超过 30 分钟的活,用户一定会想暂停;pause 才是默认,cancel/discard 是显式选择。
+16. **checkpoint 非原子写 = 崩溃后既不能续也不能退**:写 checkpoint 本身先崩,恢复逻辑就拿到半个 JSON;原子写是对自己的容错。
+17. **挂起当失败 = 模型开始编路径**:`suspended` 是状态不是错误;明确告诉模型"这条挂了,先做下一步",它才不会去猜一个不存在的目录。
+18. **只校验语法不校验意图 = 语法通过、需求跑偏**:`tsc` 绿了不代表这步做对了;`doneWhen` 逐条核对不能省。
+19. **verify 只报成功项 = 假完成**:`unverified` 必须显式出现,否则用户以为都做完了。
+20. **记忆检索不设上限 = 回查本身爆上下文**:top-k + 截断 + 只说"来自哪段",不要把整段原文灌回去。
 
 ---
 
-## 8. 测试与验证约定
+## 10. 测试与验证约定
 
 ```
 pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 ```
 
-- **loop 测试**只用 MockModelClient + 内存 ToolRegistry,覆盖:纯文本/单工具/多工具链/权限拒绝/hook 拦截/maxTurns/usage 累计。
-- **权限测试**表格驱动:5 模式 × required 组合逐格断言。
+- **loop 测试**只用 MockModelClient + 内存 ToolRegistry/Ports,覆盖:纯文本/单工具/多工具链/权限拒绝/hook 拦截/maxTurns/usage 累计/**阶段序列**/**断点恢复**。
+- **权限测试**表格驱动:5 模式 × required × sensitivity 组合逐格断言;另加 handoff、grant 到期、拒绝 sticky 三组。
+- **压缩测试**:archive-first 顺序(用假 MemoryStore 断言"archive 未被调用时不得替换 messages");指针可解析;失败回滚。
+- **记忆测试**:archive → index → search → read 闭环;损坏 index 时不崩且如实报告。
+- **流水线测试**:每阶段单独可测(locate 用临时目录造"相似命名目录");`suspended` → `resolve` 路径;`verify-turn` 的 `unverified` 判定。
 - **会话测试**:roundtrip(存→载→逐字段相等)+ 坏文件拒绝 + fromSession 恢复用量。
 - **工具测试**:临时目录沙箱内真实执行;网络工具用本地测试服务器。
-- **smoke**:`--fake-model` 标志跑一遍完整 turn 输出 golden 文件,做回归快照。
+- **smoke**:`--fake-model` 跑完整 turn 输出 golden 文件做回归快照;再加一条"kill 后 resume"的端到端脚本。
 
 ---
 
-## 9. 协作约定(AI 必读)
+## 11. 协作约定(AI 必读)
 
-- 用户要求"加个工具/加个命令"时:走 §5.3 检查单与 §6 里程碑所属层,**不新增顶层抽象**,不顺手重构无关代码。
-- 拿不准产品决策(命令名、默认权限、存储位置)时给推荐默认并继续,不要停下来问;拿不准**数据格式破坏性变更**(会话 schema、工具输入语义)时必须先问。
-- 新增依赖先列理由征求同意(§2 依赖纪律)。
-- 每完成一个里程碑,在下方追加一行决策记录;用户推翻本文任何默认时,更新对应章节 + 决策记录。
+- 用户要求"加个工具/加个命令"时:走 §6.3 检查单与 §8 所属层,**不新增顶层抽象**,不顺手重构无关代码。
+- 治理层的四个新目录(`governance/ memory/ pipeline/ trace/`)按 G1→G4 一次引入一个;引入时必须走 `core/ports.ts` 接口注入,不允许 `core/` 反向 import。
+- 拿不准产品决策(命令名、默认权限、存储位置)时给推荐默认并继续;拿不准**数据格式破坏性变更**(会话 schema、checkpoint schema、记忆索引格式、工具输入语义)时必须先问。
+- 新增依赖先列理由征求同意(§3 依赖纪律)。
+- 用户推翻本文任何默认时,更新对应章节 + 决策记录;推翻红线时必须显式说明"这是对治理契约的修改",不能悄悄绕。
+- 每完成一个里程碑,在下方追加一行决策记录。
 
 ## 已确定的用户决策
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-14 | 治理契约入宪(v2):§2 四条红线(R1 受控边界 / R2 记忆不灭 / R3 流水线固定 / R4 断点可续)+ §6.3-§6.9 契约 + §8 的 G1-G4 里程碑 | 用户四条约束审查后要求;审查证据见 `docs/constraint-audit-2026-12-14.md`
+- 2026-12-14 | 推翻 v1「中断即丢弃半截回复」:中断默认 `pause`,写 checkpoint 与 partial,可续跑;`discard` 仅保留为显式选项 | R4 要求保留中断点并支持续跑
+- 2026-12-14 | 压缩语义由「摘要替换」改为 archive-first(归档→带指针摘要→原子替换),任何一步失败则放弃压缩 | R2 要求完整上下文记忆 + 可反查索引
+- 2026-12-14 | 权限模型在偏序之外增加 `sensitivity` 分级与 `Gate`;`allow` 不再是"跳过一切",只在有效 `AutoModeGrant` 范围内生效 | R1 要求全自动需显式确认、敏感操作收缩为用户执行
 - 2026-12-14 | 输入栏重构:textarea 自动扩高(上限 10 行)、面板级 focus 态、工具栏(＋添加下拉=上传文件/添加工作目录、命令下拉、模型切换、模式自定义下拉与命令菜单同款样式、发送⇄停止);`添加工作目录` = 引擎 `setWorkingDirectory`(cwd/分支/系统提示词跟随并持久化到 config.cwd) | 用户要求;工作目录持久化进 config.json 单一配置源
 - 2026-12-14 | 桌面 UI v2:无边框自定义标题栏(窗口控制走 `sigma:window-control` IPC)、明暗主题(CSS 变量 + localStorage)、会话删除二次确认(engine.removeSession,删当前会话自动重置)、模型配置页(入口档案 CRUD + 一键获取 /v1/models + 模型映射 + 兜底模型;回合失败非认证/非中断时引擎自动回滚重试一次) | 用户逐条要求;Windows EPERM 坑:rename 被杀软占用会失败,原子写改为退避重试+copy 兜底(src/fs/atomic.ts)
 - 2026-12-14 | Agent 能力抽离为框架无关接口层:`src/agent/types.ts`(`AgentEngine` 接口:sendMessage/abort/session/模型/凭证/权限 resolve)+ `createAgentEngine` 工厂;桌面端 = Electron 主进程托管引擎(`desktop/main`,IPC `sigma:*`)+ preload `contextBridge`(`window.sigma`)+ Vue 渲染层(`desktop/renderer`);CLI(Ink)保持独立未迁移 | 用户要求"能力抽离成接口 + Vue 单独写 UI + Electron 桌面端";依赖 electron/electron-vite/vue/@vitejs/plugin-vue;打包安装器(electron-builder)未引入,暂以 desktop:dev/build 运行
@@ -302,3 +660,26 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 - 2026-12-12 | 工程规范采用 antfu 约定:@antfu/eslint-config(flat + antislop)、knip、测试与源码同目录、`pnpm ci` 门禁 | 用户环境以 antfu skill 为工程标配;TypeScript 用 6.x(typescript-eslint 尚不支持 TS 7)
 - 2026-12-12 | 产品名/命令名 = Sigma(`sigma`,存储目录 `~/.sigma/`) | 与工作区目录同名
 - 2026-12-12 | M0 骨架完成:核心类型 + MockModelClient + runTurn + echo 工具,32 测试 + smoke 全绿 | 下一步 M1(真模型 + read/write/bash + REPL)
+
+---
+
+## 13. 约束 → 实现 → 验收 对照表
+
+| 用户约束 | 落点 | 机器可判的验收 |
+|---|---|---|
+| 明确受控边界、权限收缩、敏感操作交用户执行 | §2 R1;§6.3 `sensitivity`/`handoff`;§6.4 `Gate`/`Handoff`;§7 audit | irreversible 工具在无 grant 下**必然**返回 handoff(测试断言 `result.handoff != null` 且 `execute` 未被调用) |
+| 全自动需用户确认才开启,开启后默认允许 | §6.4 `AutoModeGrant`(scope/expires/grantedBy) | 任何非 `ui-confirm` 来源的 `allow` 写入被拒;grant 过期后 gate 自动回到询问 |
+| 超阈值自动压缩并落地完整记忆 | §6.6 archive-first;§6.7 `MemoryStore.archive`;§7 memory/ | 压缩后 `full.json` 可还原原文;摘要首行正则匹配;归档失败则不压缩 |
+| 压缩记忆与完整记忆建立索引 | §6.7 `index()` / `index.json` / `INDEX.md`;摘要指针 | 给定 segmentId 能唯一定位 raw 文件;`index.json` 与目录文件一一对应 |
+| 幻觉/模棱两可时回查完整记忆 | §6.7 反幻觉阶梯;§6.6 system prompt 三条硬指令 | 构造"上下文已压掉"的问答,链路里出现 `memory` 类 trace 且回答引用 segmentId |
+| 仍有幻觉交用户判断兜底 | §6.9 `escalate` 事件;阶梯第 5 级 | 无法验证的结论必须走 `escalate`,且最终回答不得使用肯定断言 |
+| message 先成摘要再分步骤 | §6.8 ingest / plan | `TaskBrief.acceptance` 非空;`steps[]` 每步 `doneWhen` 非空 |
+| 先查指定位置,再扫最外层相似命名目录,再递归 | §6.8 locate 4 级 + 相似度打分 | 造"相似命名目录"临时树,断言 `level=2` 命中且 `candidates` 有分数 |
+| 全找不到则挂起,后续步骤命中再引用 | §6.8 `suspended` + `resolveSuspended` | 断言挂起后**后续步骤仍执行**,且命中时 `reused` 被记录 |
+| 编辑前先发现 skill/工具/第三方并复用 | §6.8 capability 顺序 | 有可复用项时不可能出现"新建实现";无复用项时 `evidence` 有理由 |
+| 编辑遵守权限约定 | §6.4 gate 在 act 前执行 | 敏感写入必过 gate,handoff 时文件未被修改(mtime 断言) |
+| 编辑后校验语法 / 是否符合步骤 | §6.8 verify-step 两层 | 注入语法错误 → 步骤 `failed` 且不进入下一步 |
+| 完成后与原始 message 比对 | §6.8 verify-turn `TurnVerdict` | 故意漏做一条 acceptance → 出现在 `missing`,回答不说"已完成" |
+| 每步可追踪 | §6.9 `TraceEvent` + §7 traces jsonl | 由 trace 能重建"阶段→步骤→工具"完整时间线 |
+| 可中断、保留中断点、从中断点继续 | §6.9 pause/checkpoint/resume | kill 进程后 resume,已完成步骤不重跑、未完成步骤继续 |
+| 每步完整思考过程 + 步骤状态 | §6.1 `thinking_delta.stepId` + `step` 事件 + UI 时间线 | 每步都有 `reasoningSummary` 与状态流转记录(`pending→running→done` 可断言) |

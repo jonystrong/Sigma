@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onMounted } from 'vue'
+import ChatHeader from './components/ChatHeader.vue'
 import ChatLog from './components/ChatLog.vue'
 import Composer from './components/Composer.vue'
 import CredentialsDialog from './components/CredentialsDialog.vue'
 import ModelPanel from './components/ModelPanel.vue'
-import PermissionDialog from './components/PermissionDialog.vue'
 import Sidebar from './components/Sidebar.vue'
 import TitleBar from './components/TitleBar.vue'
+import ToolSidebar from './components/ToolSidebar.vue'
 import { bootstrap, state } from './store'
 
 onMounted(() => {
@@ -17,17 +18,22 @@ onMounted(() => {
 <template>
   <div class="app">
     <TitleBar />
-    <ModelPanel v-if="state.modelPanelVisible" />
+    <Transition name="drawer" :duration="300">
+      <ModelPanel v-if="state.modelPanelVisible" />
+    </Transition>
     <div class="main-row">
       <Sidebar v-if="state.sidebarVisible" />
       <div class="chat-col">
-        <div class="chat-inner">
-          <ChatLog />
-          <Composer />
+        <ChatHeader />
+        <div class="chat-body">
+          <div class="chat-inner">
+            <ChatLog />
+            <Composer />
+          </div>
         </div>
       </div>
+      <ToolSidebar v-if="state.toolbarVisible" />
     </div>
-    <PermissionDialog />
     <CredentialsDialog v-if="state.credentialsDialogVisible" />
   </div>
 </template>
@@ -49,6 +55,14 @@ onMounted(() => {
 .chat-col {
   display: flex;
   flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 对话区外层:锚点栏相对它定位,避开 chat-inner 的限宽 */
+.chat-body {
+  display: flex;
   flex: 1;
   min-width: 0;
   min-height: 0;

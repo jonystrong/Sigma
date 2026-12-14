@@ -1,11 +1,14 @@
 // @env node
 import { join, resolve } from 'node:path'
 import process from 'node:process'
-import { app, BrowserWindow, ipcMain } from 'electron'
+import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { createEngineHost } from './engine-host'
 
 function iconPath(): string {
-  return resolve(process.cwd(), 'src/assets/sigma.png')
+  // 开发态用源码里的图;打包后图标由 electron-builder 复制到 resources/icon.png
+  return app.isPackaged
+    ? join(process.resourcesPath, 'icon.png')
+    : resolve(process.cwd(), 'src/assets/sigma.png')
 }
 
 async function createWindow(): Promise<void> {
@@ -28,6 +31,17 @@ async function createWindow(): Promise<void> {
   })
 
   host.attach(win.webContents)
+
+  // Markdown 链接安全策略:窗口内不打开新窗口、不导航;http(s) 一律交给系统浏览器
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url))
+      void shell.openExternal(url)
+    return { action: 'deny' }
+  })
+  win.webContents.on('will-navigate', (event, url) => {
+    if (/^https?:\/\//i.test(url))
+      event.preventDefault()
+  })
 
   // 自定义标题栏的窗口控制:minimize / toggle-maximize / close
   ipcMain.on('sigma:window-control', (_event, action: string) => {

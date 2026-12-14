@@ -12,12 +12,22 @@
   /* 派生色:柔和底色 / 深色描边 / 遮罩 / 投影 */
   --accent-soft: rgb(76 201 240 / 8%);
   --accent-strong: rgb(76 201 240 / 14%);
+  --on-accent: #12313a;
   --danger-soft: rgb(229 72 77 / 8%);
   --danger-border: #5a2a2d;
   --ok-border: #2f4a38;
   --on-danger: #ffffff;
   --overlay: rgb(0 0 0 / 55%);
   --shadow-color: rgb(0 0 0 / 50%);
+  /* markdown 代码块与语法高亮 token 色 */
+  --md-code-bg: #0d1117;
+  --hl-keyword: #c678dd;
+  --hl-string: #98c379;
+  --hl-number: #d19a66;
+  --hl-comment: #7f848e;
+  --hl-title: #61afef;
+  --hl-built: #e5c07b;
+  --hl-attr: #d19a66;
 }
 
 html.light {
@@ -32,12 +42,21 @@ html.light {
   --ok: #15803d;
   --accent-soft: rgb(10 132 208 / 10%);
   --accent-strong: rgb(10 132 208 / 16%);
+  --on-accent: #eaf6ff;
   --danger-soft: rgb(211 51 51 / 8%);
   --danger-border: #e7bcbc;
   --ok-border: #bfdccb;
   --on-danger: #ffffff;
   --overlay: rgb(0 0 0 / 30%);
   --shadow-color: rgb(0 0 0 / 12%);
+  --md-code-bg: #eef1f4;
+  --hl-keyword: #a626a4;
+  --hl-string: #50a14f;
+  --hl-number: #b76b01;
+  --hl-comment: #9aa0a6;
+  --hl-title: #4078f2;
+  --hl-built: #c18401;
+  --hl-attr: #b76b01;
 }
 
 * {
@@ -121,6 +140,24 @@ input:focus,
 textarea:focus,
 select:focus {
   border-color: var(--accent);
+}
+
+/* 模型配置抽屉:遮罩淡入 + 面板从右滑入,曲线与其他过渡保持一致 */
+.drawer-enter-active .backdrop,
+.drawer-leave-active .backdrop {
+  transition: opacity 0.24s ease;
+}
+.drawer-enter-active .panel,
+.drawer-leave-active .panel {
+  transition: transform 0.28s cubic-bezier(.22, 1, .36, 1);
+}
+.drawer-enter-from .backdrop,
+.drawer-leave-to .backdrop {
+  opacity: 0;
+}
+.drawer-enter-from .panel,
+.drawer-leave-to .panel {
+  transform: translateX(100%);
 }
 
 /* 自定义标题栏:空区域可拖拽,内部控件可点击 */

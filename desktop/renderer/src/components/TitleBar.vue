@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import type { SessionSearchHit, SigmaBridge } from '../sigma'
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import type { SigmaBridge } from '../sigma'
+import { onMounted, onUnmounted, ref } from 'vue'
 import { sigma } from '../sigma'
-import { openCredentialsFolder, openSearchHit, searchAcrossSessions, sessionTitle, state, toggleSidebar, toggleTheme } from '../store'
+import { openCredentialsFolder, sessionTitle, state, toggleSidebar, toggleTheme } from '../store'
 
 type WindowAction = 'minimize' | 'toggle-maximize' | 'close'
 type EditAction = Parameters<SigmaBridge['editAction']>[0]
@@ -37,48 +37,9 @@ function runEdit(action: EditAction): void {
   sigma().editAction(action)
 }
 
-/** 搜索:当前会话过滤 + 跨会话检索(300ms 防抖) */
-const searchOpen = ref(false)
-const searchEl = ref<HTMLInputElement | null>(null)
-let searchTimer: ReturnType<typeof setTimeout> | null = null
-
-watch(() => state.searchQuery, (query) => {
-  if (searchTimer != null)
-    clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => {
-    searchTimer = null
-    void searchAcrossSessions(query)
-  }, 300)
-})
-
-function toggleSearch(): void {
-  searchOpen.value = !searchOpen.value
-  if (searchOpen.value)
-    void nextTick(() => searchEl.value?.focus())
-  else
-    closeSearch()
-}
-
-function closeSearch(): void {
-  searchOpen.value = false
-  state.searchQuery = ''
-  state.searchResults = []
-}
-
-function hitLabel(hit: SessionSearchHit): string {
-  const name = hit.title || hit.sessionId.slice(0, 8)
-  if (!hit.cwd)
-    return name
-  const parts = hit.cwd.split(/[\\/]+/).filter(Boolean)
-  return `${name} · ${parts.at(-1) ?? hit.cwd}`
-}
-
 function onGlobalKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape')
     editMenuOpen.value = false
-    if (searchOpen.value)
-      closeSearch()
-  }
 }
 
 function onDocClick(): void {
@@ -91,8 +52,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  if (searchTimer != null)
-    clearTimeout(searchTimer)
   document.removeEventListener('click', onDocClick)
   document.removeEventListener('keydown', onGlobalKeydown)
 })
@@ -135,46 +94,6 @@ onUnmounted(() => {
             <path d="M6.25 2.75v10.5" />
           </svg>
         </button>
-        <span class="tb-item search">
-          <button
-            class="bar-btn"
-            :class="{ active: searchOpen }"
-            title="搜索聊天记录"
-            @click="toggleSearch"
-          >
-            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
-              <circle cx="6.9" cy="6.9" r="4.15" />
-              <path d="M10.1 10.1l3.2 3.2" />
-            </svg>
-          </button>
-          <template v-if="searchOpen">
-            <input
-              ref="searchEl"
-              v-model="state.searchQuery"
-              class="search-input"
-              placeholder="搜索聊天记录"
-              @keydown.esc="closeSearch"
-            >
-            <button class="bar-btn small" title="关闭搜索" @click="closeSearch">
-              ✕
-            </button>
-            <div v-if="state.searchQuery.trim() && state.searchResults.length > 0" class="hits">
-              <div class="hits-head">
-                其他会话命中 {{ state.searchResults.length }} 处
-              </div>
-              <button
-                v-for="(hit, i) in state.searchResults"
-                :key="`${hit.sessionId}-${i}`"
-                class="hit"
-                :title="hit.snippet"
-                @click="openSearchHit(hit)"
-              >
-                <span class="hit-title">{{ hitLabel(hit) }}</span>
-                <span class="hit-snippet">{{ hit.snippet }}</span>
-              </button>
-            </div>
-          </template>
-        </span>
       </div>
       <div class="right">
         <button
@@ -340,10 +259,6 @@ onUnmounted(() => {
   padding: 0 8px;
 }
 
-.bar-btn.small {
-  padding: 0 4px;
-}
-
 .ico {
   width: 14px;
   height: 14px;
@@ -357,10 +272,6 @@ onUnmounted(() => {
   position: relative;
   display: inline-flex;
   align-items: center;
-}
-
-.tb-item.search {
-  gap: 4px;
 }
 
 /* 弹出菜单挂在标题栏下,容器本身也声明 no-drag 避免空白区拖走窗口 */
@@ -409,68 +320,6 @@ onUnmounted(() => {
 .shortcut {
   color: var(--dim);
   font-size: 12px;
-}
-
-/* 内联搜索:紧贴搜索按钮向右展开,标题过长时先让位 */
-.search-input {
-  width: 160px;
-  font-size: 13px;
-  padding: 3px 8px;
-}
-
-/* 跨会话命中:挂在搜索框下方的结果面板 */
-.hits {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  z-index: 60;
-  width: 420px;
-  max-height: 340px;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  padding: 4px;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: 0 8px 24px var(--shadow-color);
-  -webkit-app-region: no-drag;
-}
-
-.hits-head {
-  color: var(--dim);
-  font-size: 12px;
-  padding: 4px 8px 6px;
-}
-
-.hit {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-  padding: 6px 8px;
-  border: none;
-  border-radius: 5px;
-  background: transparent;
-  text-align: left;
-  color: var(--text);
-}
-
-.hit:hover {
-  background: var(--accent-soft);
-}
-
-.hit-title {
-  font-size: 12px;
-  color: var(--accent);
-}
-
-.hit-snippet {
-  font-size: 12px;
-  color: var(--dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* 凭证状态胶囊:点击在资源管理器里定位 credentials.json */
