@@ -20,6 +20,7 @@ export const globTool = defineTool({
     base: z.string().optional().describe('Base directory, absolute or relative to cwd (default: cwd)'),
   }),
   requiredPermission: 'readonly',
+  sensitivity: 'reversible',
   async execute(input, ctx) {
     const base = resolve(ctx.cwd, input.base ?? '.')
     const matches: string[] = []

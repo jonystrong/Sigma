@@ -29,6 +29,7 @@ import {
   statusLine,
   switchModel,
 } from '../store'
+import GrantDialog from './GrantDialog.vue'
 import PermissionDialog from './PermissionDialog.vue'
 
 /** 输入框最大高度:约 10 行,超出滚动 */
@@ -222,6 +223,7 @@ onUnmounted(() => {
       {{ statusLine }}
     </div>
     <!-- 权限确认紧贴输入框上方,与输入区保持衔接 -->
+    <GrantDialog />
     <PermissionDialog />
     <div
       ref="panelEl"

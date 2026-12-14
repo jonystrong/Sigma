@@ -40,6 +40,10 @@ export interface AgentEngineOptions {
   credentialsPath?: string
   /** 变更记录持久化目录(默认 sessionsDir 同级的 changes 目录) */
   changesDir?: string
+  /** 记忆归档目录(默认 sessionsDir 同级的 memory 目录) */
+  memoryDir?: string
+  /** 审计落盘根目录(默认 sessionsDir 的上一级,即 ~/.sigma) */
+  auditDir?: string
 }
 
 export interface EngineSnapshot {
@@ -72,6 +76,8 @@ export type EngineEvent
     | { type: 'turn-error', sessionId: string, message: string, auth?: boolean, aborted?: boolean }
     | { type: 'busy', sessionId: string, busy: boolean }
     | { type: 'permission-request', sessionId: string, requestId: string, request: PermissionRequest }
+    /** 请求用户二次确认"开启全自动":用户点头才产生 grant,未确认前模式不变 */
+    | { type: 'grant-request', sessionId: string, requestId: string, detail: GrantRequestDetail }
     /** 写入类工具成功修改文件;渲染层据此显示变更状态与逐行 diff */
     | { type: 'file-change', sessionId: string, toolUseId: string, change: import('../core/types').FileChange, at: number }
     | { type: 'notice', text: string, level: 'info' | 'warn' | 'error' }
@@ -87,6 +93,17 @@ export type SendMessageResult
 
 /** 最多同时进行的会话数(超出时拒绝新的发送并提示) */
 export const MAX_CONCURRENT_SESSIONS = 3
+
+/** 全自动授权申请详情(UI 据此渲染确认卡片) */
+export interface GrantRequestDetail {
+  reason: string
+  /** 授权覆盖的工具;空表示全部 */
+  tools: string[]
+  /** 建议有效期(分钟),到期自动降级为逐步确认 */
+  ttlMinutes: number
+  /** 仍不会被自动放行的动作:不可逆操作永远只给一次确认 */
+  excluded: string
+}
 
 export interface ModelListInfo {
   current: string
@@ -159,6 +176,8 @@ export interface AgentEngine {
   setGroupMeta: (cwd: string, meta: GroupMeta | null) => Promise<Record<string, GroupMeta>>
   /** 解决权限询问(对应 onEvent 里的 permission-request) */
   resolvePermission: (requestId: string, allow: boolean) => void
+  /** 解决全自动授权申请(对应 onEvent 里的 grant-request);allow 才真正切到 allow */
+  resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number) => void
   /** 立即持久化当前会话 */
   persist: () => void
   /** 执行斜杠命令(/cost /clear /help 等);非命令输入返回 handled:false */

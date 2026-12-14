@@ -1,4 +1,5 @@
 import type { AgentMessage } from '../core/types'
+import type { MemorySegment } from '../memory/types'
 import type { Summarizer } from './types'
 
 function blockText(message: AgentMessage): string {
@@ -29,8 +30,11 @@ function mentionedPaths(messages: AgentMessage[]): string[] {
 
 /** 零成本降级摘要:Scope / 最近用户请求 / 涉及文件 / 时间线 */
 export class HeuristicSummarizer implements Summarizer {
-  async summarize(messages: AgentMessage[]): Promise<string> {
+  async summarize(messages: AgentMessage[], segment?: MemorySegment): Promise<string> {
     const sections: string[] = []
+
+    if (segment)
+      sections.push(`归档指针:${segment.id}(消息 [${segment.from}, ${segment.to}))`)
 
     const firstUser = messages.find(m => m.role === 'user')
     const firstText = firstUser?.content.find(b => b.type === 'text')

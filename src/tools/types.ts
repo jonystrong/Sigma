@@ -1,4 +1,5 @@
 import type { z } from 'zod'
+import type { Sensitivity } from '../governance/types'
 import type { PermissionMode } from '../permissions/types'
 
 export interface ToolContext {
@@ -20,5 +21,10 @@ export interface ToolSpec<S extends z.ZodType = z.ZodType> {
   description: string
   schema: S
   requiredPermission: PermissionMode
+  /**
+   * 动作敏感度:irreversible 一律不由模型执行(移交用户)。
+   * 未声明按 sensitive 处理(保守默认);bash/node_repl 还会按命令内容再升级。
+   */
+  sensitivity?: Sensitivity
   execute: (input: z.infer<S>, ctx: ToolContext) => Promise<ToolResult>
 }

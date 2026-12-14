@@ -52,6 +52,7 @@ export function createWebSearchTool(endpoint = 'https://lite.duckduckgo.com/lite
       query: z.string().min(1).describe('Search query'),
     }),
     requiredPermission: 'dangerFullAccess',
+    sensitivity: 'sensitive',
     async execute(input, ctx) {
       const target = `${endpoint}?q=${encodeURIComponent(input.query)}`
       const signals = [

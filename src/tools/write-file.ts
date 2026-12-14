@@ -20,6 +20,7 @@ export const writeFileTool = defineTool({
     content: z.string().describe('Full file content to write'),
   }),
   requiredPermission: 'workspaceWrite',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     const target = isAbsolute(input.path)
       ? input.path

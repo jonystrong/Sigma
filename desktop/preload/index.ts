@@ -56,6 +56,8 @@ const bridge = {
     ipcRenderer.invoke('sigma:save-credentials', input),
   resolvePermission: (requestId: string, allow: boolean): void =>
     void ipcRenderer.invoke('sigma:resolve-permission', requestId, allow),
+  resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number): void =>
+    void ipcRenderer.invoke('sigma:resolve-auto-grant', requestId, allow, ttlMinutes),
   persist: (): Promise<void> => ipcRenderer.invoke('sigma:persist'),
   onEngineEvent: (callback: (event: unknown) => void): (() => void) => {
     const listener = (_event: unknown, payload: unknown): void => callback(payload)

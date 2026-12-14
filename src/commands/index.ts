@@ -26,6 +26,11 @@ export interface CommandContext {
   modelCandidates: string[]
   /** 交互式配置网关凭证(token/baseURL,写入 credentials.json 并重建客户端) */
   login: () => Promise<void>
+  /**
+   * 申请切到全自动(allow)。必须由宿主发出二次确认,
+   * 命令层不得直接改 deps.permissions.mode:受控边界只开在 UI 上。
+   */
+  requestAutoMode: () => Promise<void>
 }
 
 export interface CommandSpec {
@@ -186,7 +191,7 @@ export const COMMANDS: CommandSpec[] = [
     name: 'permissions',
     description: '查看或切换权限模式(readonly / workspaceWrite / dangerFullAccess / prompt / allow)',
     usage: '/permissions [<mode>]',
-    run: (ctx, args) => {
+    run: async (ctx, args) => {
       const target = args[0] as PermissionMode | undefined
       if (!target) {
         ctx.print(`当前模式:${ctx.deps.permissions.mode};可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
@@ -194,6 +199,12 @@ export const COMMANDS: CommandSpec[] = [
       }
       if (!(target in PERMISSION_ORDER)) {
         ctx.print(`未知模式 "${target}";可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
+        return
+      }
+      if (target === 'allow') {
+        // 全自动必须用户二次确认;命令只发起申请,不直接生效
+        await ctx.requestAutoMode()
+        ctx.print('已发出全自动授权申请,请在确认卡片上同意后才生效')
         return
       }
       ctx.deps.permissions.mode = target

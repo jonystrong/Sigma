@@ -78,6 +78,7 @@ export const grepTool = defineTool({
     include: z.string().optional().describe('Filename filter with * wildcards, e.g. "*.ts"'),
   }),
   requiredPermission: 'readonly',
+  sensitivity: 'reversible',
   async execute(input, ctx) {
     let regex: RegExp
     try {

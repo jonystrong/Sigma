@@ -16,11 +16,13 @@ description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / E
 | v1(本文 §1-§5 主体) | harness 骨架:loop / 工具 / 权限偏序 / 会话 / 压缩 / 提示词 / 子代理 / MCP | 已落地(M0-M6) |
 | v2(§2、§6.3-§6.9、§7、§8 G1-G4、§13) | 治理层:受控边界、记忆归档、七阶段流水线、断点续跑 | 待实施 |
 | v3(§4、§5.16-18、§6.10-§6.11、§7、§8 M7、§9.21-28) | 宿主面:并发会话、文件变更追踪、右侧工具面与宿主能力边界 | 已落地(M7) |
+| v4(§0、§8 G1-G2、§9.29-32、§12、§14) | 治理层第一批落地记录:G1 边界门禁、G2 记忆归档(含实现落点与偏离说明) | 已落地(G1/G2) |
 
 **冲突裁决顺序**:用户当前明确指令 > §2 四条红线 > 本文其余契约 > 现有代码习惯。
 红线不允许"这次是特殊情况"绕过;确实要改红线,先改本文并记入决策记录,再改代码。
 
-实施顺序建议:G1 → G2 → G3 → G4(理由见 §8)。**不要并行铺开**,治理层每一步都要能被测试证明。
+实施顺序:G1 → G2 已完成(见 §14 落点表);下一步 G3(七阶段流水线 + 断点)→ G4(校验 + 反幻觉阶梯)。
+**不要并行铺开**,治理层每一步都要能被测试证明。
 
 ---
 
@@ -650,8 +652,8 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 | **M5 扩展工具** | web_fetch/web_search/todo/node REPL | 每工具独立单测(本地测试服务器,不碰外网) |
 | **M6 深化** | 子代理、hooks、MCP stdio、tool_search、渲染安全边界 | 子代理无 agent 工具且 32 轮封顶;hook 退出码 2 能拦截工具 |
 | **M7 变更追踪 + 工具面(v3,已完成)** | 写入类工具上报 `meta.change`、loop 透传 meta、engine 聚合落盘 + `file-change` 事件、右侧工具面(文件树/预览/变更列表/diff/网页预览/终端)、并发会话(≤3) | ① 编辑后 `changes/<sid>.json` 有记录且对话出现 diff 徽标 ② 同文件连续两次编辑只留一条、`before` 是最早内容 ③ 越界路径预览被拒 ④ webview 跳非 http(s)/file 被拦 ⑤ 终端/外部浏览器只能由点击触发 ⑥ 两会话并行不串台 |
-| **G1 边界门禁** | `sensitivity` 分级 + `Gate` + `Handoff` + `AutoModeGrant` + `AuditSink` | ① `/permissions allow` 不再直接生效,只唤起确认框 ② `rm -rf`/`git push --force` 类命令产出 handoff 而非执行 ③ 拒绝后同回合重发同命令不再弹窗 ④ audit jsonl 有对应记录 |
-| **G2 记忆归档** | archive-first 压缩 + `memory/` 目录 + index + `memory_search`/`memory_read` | ① 触发压缩后 `0001-full.json` 存在且能还原原文 ② 摘要首行指针可解析 ③ 压缩故意写盘失败 → 本轮不压缩,上下文不变 ④ 删掉摘要仍能用 search 定位 |
+| **G1 边界门禁(v4,已完成)** | `sensitivity` 分级 + `Gate` + `Handoff` + `AutoModeGrant` + `AuditSink`;**实际顺序先 G1 后 G2**:门是一切动作的前置条件,记忆归档属于"压缩时"才发生的路径,先立门再改压缩能把风险面收窄 | ① `/permissions allow` 不再直接生效,只发 grant-request ② `rm -rf`/`git push --force` 类命令产出 handoff 且 `execute` 未被调用 ③ 同回合重发被拒命令不再弹窗(per-turn 拒绝记忆) ④ `~/.sigma/audit/YYYY-MM.jsonl` 有对应记录 |
+| **G2 记忆归档(v4,已完成)** | archive-first 压缩 + `memory/` 目录 + `index.json`/`INDEX.md` + `memory_search`/`memory_read` + 系统提示词反幻觉三条;**没有 MemoryStore 就不压缩**(fail-honest,不销毁原文) | ① 触发压缩后 `NNNN-full.json` 存在且能还原原文 ② 续接消息首行带 `归档指针 <sessionId>#NNNN` ③ 归档抛错 → 本轮不压缩,`messages` 长度不变 ④ `memory_search` 能定位到指针,`memory_read` 能读回原文 ⑤ 索引损坏按空处理不抛错 |
 | **G3 流水线 + 断点** | 七阶段状态机 + `TurnPlan` + locate 4 级 + capability 探测 + checkpoint/trace | ① 任务中途 kill 进程 → 重启 resume 从断点续,不重复已完成步骤 ② locate 未命中 → `suspended` 且后续步骤能引用 ③ 有"复用/无可复用"证据 ④ trace 能重建出完整步骤时间线 |
 | **G4 校验 + 反幻觉** | verify-step/verify-turn + 反幻觉阶梯 + UI 步骤时间线 | ① 语法错误能被 verify-step 拦住 ② verify-turn 产出 `unverified` 且回答不再宣称完成 ③ 构造"已被压掉的事实",模型先 memory_search 再答 ④ 查完仍不确定时发 escalate 而非编造 |
 
@@ -689,6 +691,10 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 26. **webview 不锁协议 = 一条链接直达 file:// 或自定义协议**:`will-navigate` 与 `setWindowOpenHandler` 两个都要管,新窗口外跳系统浏览器。
 27. **并发会话忘了 sessionId = 串台**:事件、缓存、落盘少一个 sessionId,A 会话的输出就出现在 B 会话里,而且只在并行时才复现。
 28. **全局配置只改 active runner = 后台会话静默用旧配置**:切模型/换权限必须遍历全部 runner;否则后台那条会话跑完了你才发现用的是旧模型。
+29. **先写摘要再归档 = 归档失败但上下文已换**:顺序必须是 归档 → 摘要 → 原子替换。任何一步失败只能"不压缩",不能"压缩了一半";`archive` 抛错时连 summarizer 都不该调用。
+30. **摘要不带指针 = 记忆在盘上但模型找不到**:指针(`sessionId#NNNN`)要进续接消息首行,并作为 summarizer 的输入之一;否则压缩后模型只能凭残存印象说话,等于把幻觉制度化。
+31. **命令风险用正则硬匹配 rm = 要么漏判要么回溯爆炸**:`rm` 的 flag 语法(合并短参、`sudo` 前缀、`--recursive`)不适合单条正则;拆 token 判"是否递归 + 目标是否根/家目录",其余不可逆特征(强推、改历史、下载即执行)才用正则。
+32. **allow 模式当成"跳过一切" = 门形同虚设**:`mode==='allow'` 必须先校验 `AutoModeGrant`(scope/expiresAt/grantedBy),没有有效 grant 就退化为逐步询问;grant 只能由 UI 二次确认产生,斜杠命令与模型都无权写入。
 
 ---
 
@@ -708,6 +714,8 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 - **变更追踪测试(v3)**:写工具 → 断言 `meta.change` 的 before/after/status 正确(新建时 before 为空串);`mergeFileChange` 的三种合并(同文件二次编辑、created→modified、超出 200 条);落盘失败只出警告;`meta` 脏数据被忽略。
 - **并发会话测试(v3)**:两个会话并行跑 mock 回合,断言事件 sessionId 不串、变更记录按会话隔离、超过 3 个返回 `limitReached`、切模型广播到全部 runner。
 - **宿主守卫测试(v3)**:`insideWorkspace` 对 `..`、绝对路径、符号链接式越界的拒绝;二进制扩展名返回提示而非正文;webview 导航白名单命中/放行。
+- **边界门测试(v4)**:`judgeGate` 表格驱动(5 模式 × required × sensitivity)+ handoff 断言"`execute` 未被调用"+ grant 过期/作用域不匹配 + per-turn 拒绝记忆 + `classifyCommand` 的 `sudo rm -rf ~`、`git push --force`、`curl|sh`、`rm -rf node_modules`(必须是 sensitive 不是 irreversible)。
+- **记忆层测试(v4)**:archive 落盘与索引、`read` 区间、`search` 命中与片段、`saveSummary` 回填 `summaryPath`、索引损坏返回空数组、同会话序号递增。
 - **smoke**:`--fake-model` 跑完整 turn 输出 golden 文件做回归快照;再加一条"kill 后 resume"的端到端脚本。
 
 ---
@@ -726,6 +734,11 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-14 | G1 + G2 落地(v4):门在 `src/governance/{types,gate,command-risk,audit}.ts`,loop 只调 `gate.judge`;授权走 `grant-request` 事件 + `resolveAutoModeGrant`,默认 TTL 30 分钟;记忆在 `src/memory/{types,store}.ts`,压缩改造为 archive-first;新增工具 `memory_search`/`memory_read` | 用户要求"在 iteration 分支按新 skill 新增后续功能";先立门(G1)再改压缩(G2),因为门是所有动作的前置条件
+- 2026-12-14 | 实现顺序与审查报告 P0 的差异:报告按"危害大小"排(G2/G3 优先),实际按"依赖关系"排(G1 先行) | 压缩路径只有压缩发生时才能触发,而门覆盖全部工具调用;先把门立住,G2 的改造才有统一入口可挂
+- 2026-12-14 | `maybeAutoCompact` 缺 `MemoryStore` 时**直接不压缩**(而非退回旧行为) | 旧行为就是销毁式压缩;没有归档能力时压缩等于删数据,fail-honest 优于"看起来在工作"
+- 2026-12-14 | 归档失败 / 摘要失败都返回 `false` 且 `messages` 不变;`saveSummary` 失败只做 best-effort(指针已在索引里) | R2:宁可上下文变长,不可丢原文;摘要文件缺失可以由 `memory_read` 直接读原文补偿
+- 2026-12-14 | 中断 `pause`/checkpoint 仍未实现(G3);当前 `abort` 语义维持"丢弃半截回复",v2 的推翻记录继续有效但尚未落地 | 本轮聚焦 G1/G2;R4 是 G3 的验收项,不能靠改文档冒充完成
 - 2026-12-14 | 宿主面增补(v3):变更追踪(`meta.change` → `file-change` 事件 → `~/.sigma/changes/<sid>.json`,按 path 聚合 ≤200)、右侧工具面(标签 `home/browser/files/changes/diff/file`)、工作区文件树与预览(≤800 节点 / 深度 6 / 正文 20 万字符 / 二进制只提示)、内嵌网页预览(webview 仅 `http/https/file`) | 用户要求"根据新增代码更新 skill";可审阅的编辑证据是 R1 审计在 UI 上的落点
 - 2026-12-14 | 宿主能力(开终端、开外部浏览器、读工作区文件、webview)一律不注册为 agent 工具,只能由用户点击触发;host 侧做 `insideWorkspace` 二次校验 | 铁律 17:宿主能力是用户的手,不是模型的手;一旦变成工具就等于给模型开了后门
 - 2026-12-14 | 并发会话契约:上限 3、一会话一 runner、会话级事件必带 sessionId、全局配置变更广播到全部 runner | 代码已支持并行会话,此前 skill 未记录;不写契约必然串台
@@ -780,3 +793,23 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 | 编辑可被用户审阅、可回溯(v3) | §6.11 变更追踪;§7 `changes/` | 编辑后 `changes/<sid>.json` 有记录、对话出现 diff 徽标、可下载 `.patch` |
 | 宿主能力不得成为绕过门的后门(v3) | §5.17;§6.11 能力边界表 | ToolRegistry 中不存在 terminal/browser/preview 类工具;越界路径被 host 拒绝 |
 | 并发会话不串台(v3) | §6.10;§5.18 | 两会话并行时事件、变更记录、权限请求按 sessionId 严格隔离;超限返回 `limitReached` |
+
+---
+
+## 14. 实现落点(G1/G2 已落地,改动前先读这里)
+
+| 契约 | 文件 | 关键符号 | 接线点 |
+|---|---|---|---|
+| R1 敏感度 | `src/governance/types.ts` | `Sensitivity` / `maxSensitivity` / `Handoff` / `AutoModeGrant` / `AuditEvent` | `src/tools/types.ts` 的 `ToolSpec.sensitivity`;各工具声明 `sensitivity`(readonly→reversible、写/危险→sensitive) |
+| R1 命令风险 | `src/governance/command-risk.ts` | `classifyCommand`(rm 拆 token,其余正则)/ `effectiveSensitivity` | `src/core/loop.ts` 在调 gate 前算一次 |
+| R1 门 | `src/governance/gate.ts` | `judgeGate`(纯函数)/ `createGate`(带 per-turn 拒绝记忆)/ `isGrantActive` | `loop.runTurn` 取 `deps.gate ?? createGate(...)`,每回合 `beginTurn()` |
+| R1 审计 | `src/governance/audit.ts` | `FileAuditSink`(append-only,`~/.sigma/audit/YYYY-MM.jsonl`) | engine 构造一次,注入每个 runner 的 `deps.audit` |
+| R1 授权 | `src/agent/engine.ts` | `requestAutoGrant` / `applyMode` / `resolveAutoModeGrant`(`DEFAULT_GRANT_TTL_MINUTES=30`) | `EngineEvent.grant-request` → preload `resolveAutoModeGrant` → `GrantDialog.vue`;`/permissions allow` 只发申请(`CommandContext.requestAutoMode`) |
+| R2 压缩 | `src/compaction/index.ts` | `maybeAutoCompact`(归档→摘要→原子替换;缺 memory 直接 false) | engine 的 `autoCompact` 注入同一个 `FileMemoryStore` |
+| R2 记忆 | `src/memory/{types,store}.ts` | `MemoryStore` / `FileMemoryStore`(`archive`/`saveSummary`/`index`/`search`/`read`) | `~/.sigma/memory/{index.json,INDEX.md,<sid>/NNNN-full.json,NNNN-summary.md}` |
+| R2 回查 | `src/tools/memory-{search,read}.ts` | 只读工具,`sensitivity: 'reversible'` | engine 与 CLI 都注册;提示词见 `src/prompts/system.ts` |
+
+**尚未实现(按顺序接着做)**:G3(`src/pipeline/*`、`checkpoint`、七阶段状态机、`abort('pause')` 与 `resumeFromCheckpoint`)、G4(`verify-step`/`verify-turn`、`escalate` 事件、UI 步骤时间线)。G3 未落地前,**不要**在文档或界面上声称"支持断点续跑"。
+
+验证命令:`pnpm typecheck && pnpm typecheck:desktop && pnpm lint && pnpm knip && pnpm test`。
+本机(Windows,无 bash)基线:`src/hooks/runner.test.ts` 3 例 + `src/tools/bash.test.ts` 1 例因缺 bash 失败,属既有环境性失败;判断回归看"是否新增失败项"。

@@ -43,6 +43,7 @@ export const todoListTool = defineTool({
   ].join(' '),
   schema: z.object({}),
   requiredPermission: 'readonly',
+  sensitivity: 'reversible',
   async execute(_input, ctx) {
     const { items, warning } = await readTodos(ctx)
     return {
@@ -71,6 +72,7 @@ export const todoWriteTool = defineTool({
     id: z.number().int().optional().describe('Task id (action=done|remove)'),
   }),
   requiredPermission: 'workspaceWrite',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     const { items, warning } = await readTodos(ctx)
     if (warning && items.length === 0 && input.action !== 'add') {

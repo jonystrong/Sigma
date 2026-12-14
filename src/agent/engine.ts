@@ -3,6 +3,7 @@ import type { ModelProfile } from '../config/store'
 import type { TurnDeps } from '../core/loop'
 import type { FileChange, TurnSummary } from '../core/types'
 import type { SigmaCredentials } from '../credentials/store'
+import type { AutoModeGrant } from '../governance/types'
 import type { ModelClient } from '../model/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
 import type { Session } from '../session/types'
@@ -26,7 +27,10 @@ import { DEFAULT_MODEL_CANDIDATES, loadConfig, saveConfig } from '../config/stor
 import { runTurn } from '../core/loop'
 import { UsageTracker } from '../core/usage'
 import { loadCredentials, saveCredentials as writeCredentialsFile } from '../credentials/store'
+import { FileAuditSink } from '../governance/audit'
+import { createGate, isGrantActive } from '../governance/gate'
 import { connectMcpServer, parseMcpConfig } from '../mcp/client'
+import { FileMemoryStore } from '../memory/store'
 import { AnthropicClient, DEFAULT_MAX_TOKENS, DEFAULT_MODEL } from '../model/anthropic'
 import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { SYSTEM_PROMPT } from '../prompts/system'
@@ -39,6 +43,8 @@ import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
+import { createMemoryReadTool } from '../tools/memory-read'
+import { createMemorySearchTool } from '../tools/memory-search'
 import { nodeReplTool } from '../tools/node-repl'
 import { readFileTool } from '../tools/read-file'
 import { ToolRegistry } from '../tools/registry'
@@ -54,6 +60,9 @@ const CREDENTIALS_EXAMPLE_HINT = '{ "authToken": "<令牌>", "baseURL": "https:/
 
 /** 每个会话最多保留的变更记录数(超出丢弃最旧的) */
 const MAX_FILE_CHANGES_PER_SESSION = 200
+
+/** 全自动授权默认有效期(分钟);到期自动降级为一事一问 */
+const DEFAULT_GRANT_TTL_MINUTES = 30
 
 const COMMAND_NAMES = COMMANDS.map(c => `/${c.name}${c.aliases?.length
   ? `(${c.aliases.map(a => `/${a}`).join(' ')})`
@@ -152,6 +161,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   const configPath = options.configPath ?? join(homedir(), '.sigma', 'config.json')
   /** 变更记录持久化目录:每个会话一个 JSON 文件(sessionsDir 的同级 changes) */
   const changesDir = options.changesDir ?? resolve(sessionsDir, '..', 'changes')
+  /** 记忆归档目录(压缩前原文落在 memory/<sessionId>/NNNN-full.json) */
+  const memoryDir = options.memoryDir ?? resolve(sessionsDir, '..', 'memory')
+  /** 审计目录(权限/授权/移交/模式切换 append-only) */
+  const auditDir = options.auditDir ?? resolve(sessionsDir, '..')
 
   const { config, warning: configWarning } = await loadConfig(configPath)
   // 凭证位置可由用户在设置里改,存 config.json;旧配置没有该字段就走默认
@@ -171,7 +184,6 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       : String(err)
   }
   const model = config.model ?? DEFAULT_MODEL
-  const mode: PermissionMode = config.permissionMode ?? 'workspaceWrite'
 
   const listeners = new Set<(event: EngineEvent) => void>()
   let hasListeners = false
@@ -187,6 +199,27 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
   /** 内存缓存:sessionId -> 变更记录(新的在前);磁盘文件为持久层 */
   const changeLogs = new Map<string, FileChangeRecord[]>()
+
+  /** 审计:append-only,写失败只提示不阻塞 */
+  const audit = new FileAuditSink(auditDir, (error) => {
+    emit({
+      type: 'notice',
+      text: `[审计写入失败] ${error instanceof Error
+        ? error.message
+        : String(error)}`,
+      level: 'warn',
+    })
+  })
+
+  /**
+   * 全自动授权:默认没有。只有 UI 二次确认(resolveAutoModeGrant)才会产生;
+   * 过期即失效,失效后 allow 模式自动退化为一事一问。
+   */
+  let autoGrant: AutoModeGrant | null = null
+  let mode: PermissionMode = config.permissionMode ?? 'workspaceWrite'
+  const grantWaiters = new Map<string, (allow: boolean) => void>()
+
+  const grantActive = (tool: string): boolean => isGrantActive(autoGrant, tool)
 
   /** 变更记录读写串行链:避免并发装载/追加互相覆盖缓存 */
   let changeLogChain: Promise<unknown> = Promise.resolve()
@@ -288,6 +321,11 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   }))
   registry.register(createToolSearchTool(registry))
 
+  /** 记忆层:压缩前原文归档 + 索引检索。工具与压缩共用同一个实例 */
+  const memory = new FileMemoryStore(memoryDir)
+  registry.register(createMemorySearchTool(memory))
+  registry.register(createMemoryReadTool(memory))
+
   const systemPrompt = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
     cwd: currentCwd,
     toolNames: registry.names(),
@@ -346,6 +384,13 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       },
       usage: tracker,
       context,
+      gate: createGate({
+        getMode: () => deps.permissions.mode,
+        requiredFor: name => registry.requiredFor(name),
+        getGrant: () => autoGrant,
+        getCwd: () => context.cwd,
+      }),
+      audit,
       prompter: {
         decide: async (request) => {
           const requestId = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
@@ -377,6 +422,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         maxMessages: DEFAULT_MAX_MESSAGES,
         maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
         summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
+        memory,
       },
     }
     return {
@@ -486,6 +532,42 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
   const emitFocusChanged = (): void => {
     emit({ type: 'focus-changed', sessionId: activeId })
+  }
+
+  /** 应用权限模式:同步所有 runner + 落审计 + 通知(唯一改 mode 的入口) */
+  function applyMode(next: PermissionMode, why: string): void {
+    mode = next
+    for (const runner of runners.values())
+      runner.deps.permissions.mode = next
+    void audit.record({
+      ts: new Date().toISOString(),
+      kind: 'mode',
+      mode: next,
+      decision: 'allow',
+    })
+    emit({ type: 'notice', text: `权限模式已切换:${next}(${why};下一回合生效)`, level: 'info' })
+  }
+
+  /**
+   * 申请全自动授权:发 grant-request 给 UI,等用户二次确认。
+   * 未确认前不做任何模式变更:全自动只有用户能开。
+   */
+  function requestAutoGrant(reason: string, ttlMinutes: number = DEFAULT_GRANT_TTL_MINUTES): Promise<boolean> {
+    const requestId = `grant-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+    emit({
+      type: 'grant-request',
+      sessionId: activeId,
+      requestId,
+      detail: {
+        reason,
+        tools: [],
+        ttlMinutes,
+        excluded: '不可逆操作(递归删除、强推、改历史、对外发布)仍然逐次确认或移交给你',
+      },
+    })
+    return new Promise((resolve) => {
+      grantWaiters.set(requestId, resolve)
+    })
   }
 
   /** 把会话文件恢复成一个 runner 并登记;已在运行中的会话直接复用其内存态 */
@@ -679,6 +761,11 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         modelCandidates: [
           ...(config.models ?? DEFAULT_MODEL_CANDIDATES),
         ],
+        requestAutoMode: async () => {
+          const allowed = await requestAutoGrant('用户通过 /permissions allow 申请')
+          if (allowed)
+            applyMode('allow', '已获用户二次确认')
+        },
       }
       await command.run(commandContext, parsed.args)
       emitSessionChanged(runner)
@@ -686,9 +773,50 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
     getPermissionMode: () => depsOfActive()?.permissions.mode ?? mode,
     setPermissionMode(next) {
-      for (const runner of runners.values())
-        runner.deps.permissions.mode = next
-      emit({ type: 'notice', text: `权限模式已切换:${next}(下一回合生效)`, level: 'info' })
+      if (next === 'allow') {
+        if (grantActive('*'))
+          return
+        void requestAutoGrant('切换到完全放行模式').then((allowed) => {
+          if (allowed)
+            applyMode('allow', '已获用户二次确认')
+          else
+            emit({ type: 'notice', text: '已取消:未确认全自动授权,权限模式保持不变', level: 'info' })
+        })
+        return
+      }
+      // 离开全自动:授权立即回收,不允许残留放行
+      autoGrant = null
+      applyMode(next, '用户切换')
+    },
+    resolveAutoModeGrant(requestId, allow, ttlMinutes) {
+      const resolve = grantWaiters.get(requestId)
+      if (!resolve)
+        return
+      grantWaiters.delete(requestId)
+      if (allow) {
+        const ttl = ttlMinutes ?? DEFAULT_GRANT_TTL_MINUTES
+        autoGrant = {
+          scope: 'session',
+          expiresAt: new Date(Date.now() + ttl * 60_000).toISOString(),
+          grantedBy: 'ui-confirm',
+          reason: '用户二次确认',
+        }
+        void audit.record({
+          ts: new Date().toISOString(),
+          kind: 'grant',
+          decision: 'allow',
+          mode: 'allow',
+        })
+        emit({ type: 'notice', text: `全自动已开启,${ttl} 分钟内有效;不可逆操作仍需逐次确认`, level: 'warn' })
+      }
+      else {
+        void audit.record({
+          ts: new Date().toISOString(),
+          kind: 'grant',
+          decision: 'reject',
+        })
+      }
+      resolve(allow)
     },
     async setWorkingDirectory(dir) {
       await applyCwd(dir)

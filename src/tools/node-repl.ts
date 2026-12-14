@@ -23,6 +23,7 @@ export const nodeReplTool = defineTool({
     timeoutMs: z.number().int().positive().max(MAX_TIMEOUT_MS).optional(),
   }),
   requiredPermission: 'dangerFullAccess',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     const timeoutMs = Math.min(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
     const child = spawn(process.execPath, ['--input-type=module', '-e', input.code], {

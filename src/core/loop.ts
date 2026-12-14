@@ -1,14 +1,20 @@
 import type { CompactionConfig } from '../compaction/types'
+import type { Gate } from '../governance/gate'
+import type { AuditEvent, AuditSink, Handoff } from '../governance/types'
 import type { HookRunner } from '../hooks/types'
 import type { ModelClient } from '../model/types'
-import type { PermissionPolicy, PermissionPrompter } from '../permissions/types'
+import type { PermissionPolicy, PermissionPrompter, PermissionRequest } from '../permissions/types'
 import type { Session } from '../session/types'
 import type { ToolRegistry } from '../tools/registry'
 import type { ToolContext } from '../tools/types'
 import type { AgentEvent, AgentMessage, ContentBlock, TokenUsage, TurnSummary } from './types'
 import type { UsageTracker } from './usage'
 import { maybeAutoCompact } from '../compaction'
-import { authorize } from '../permissions/policy'
+import { effectiveSensitivity } from '../governance/command-risk'
+import { createGate, digestInput } from '../governance/gate'
+
+type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>
+interface ToolOutcome { block: Extract<ContentBlock, { type: 'tool_result' }>, meta?: Record<string, unknown> }
 
 export interface TurnDeps {
   model: ModelClient
@@ -21,6 +27,10 @@ export interface TurnDeps {
   context: ToolContext
   prompter?: PermissionPrompter
   hooks?: HookRunner
+  /** 边界门:缺省时按 permissions 现造一个(等价旧行为,但保留不可逆 handoff) */
+  gate?: Gate
+  /** 审计:缺省不写盘(测试/CLI 场景) */
+  audit?: AuditSink
   /** UI 副作用唯一出口:渲染层订阅事件,loop 不感知终端 */
   onEvent?: (e: AgentEvent) => void
   maxTurns?: number
@@ -46,6 +56,14 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
   let iterations = 0
   let stoppedByMaxTurns = false
 
+  const gate = deps.gate ?? createGate({
+    getMode: () => deps.permissions.mode,
+    requiredFor: name => deps.permissions.requiredFor(name),
+    getGrant: () => null,
+    getCwd: () => deps.context.cwd,
+  })
+  gate.beginTurn?.()
+
   while (true) {
     if (deps.maxTurns != null && iterations >= deps.maxTurns) {
       stoppedByMaxTurns = true
@@ -70,7 +88,7 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
 
     for (const use of toolUses) {
       const startedAt = Date.now()
-      const { block: result, meta } = await runToolUse(use, deps)
+      const { block: result, meta } = await runToolUse(use, deps, gate)
       deps.onEvent?.({
         type: 'tool_result',
         toolUseId: use.id,
@@ -186,18 +204,110 @@ async function buildAssistantMessage(
   return message
 }
 
-/** authorize → pre-hook → execute → post-hook;每个拒绝环节都产出结构化 isError 结果 */
-async function runToolUse(
-  use: Extract<ContentBlock, { type: 'tool_use' }>,
-  deps: TurnDeps,
-): Promise<{ block: Extract<ContentBlock, { type: 'tool_result' }>, meta?: Record<string, unknown> }> {
-  const decision = await authorize(deps.permissions, use.name, summarizeInput(use.input), deps.prompter)
-  if (!decision.allowed) {
+/**
+ * gate 判定 → (deny 直接回绝 | handoff 移交用户 | ask 走 prompter)→ pre-hook
+ * → 执行 → post-hook。每个拒绝环节都产出结构化 isError 结果。
+ */
+async function runToolUse(use: ToolUse, deps: TurnDeps, gate: Gate): Promise<ToolOutcome> {
+  const spec = deps.tools.get(use.name)
+  const sensitivity = effectiveSensitivity(use.name, use.input, spec?.sensitivity)
+  const digest = digestInput(use.input)
+  const verdict = gate.judge({
+    tool: use.name,
+    input: use.input,
+    sensitivity,
+    digest,
+  })
+  const base = {
+    tool: use.name,
+    sensitivity,
+    mode: deps.permissions.mode,
+    inputDigest: digest,
+  }
+
+  if (verdict.action === 'deny') {
+    await audit(deps, {
+      ts: new Date().toISOString(),
+      kind: 'permission',
+      decision: 'deny',
+      ...base,
+    })
     return {
-      block: errorResult(use.id, { error: 'permission_denied', tool: use.name, reason: decision.reason }),
+      block: errorResult(use.id, { error: 'permission_denied', tool: use.name, reason: verdict.reason }),
     }
   }
 
+  if (verdict.action === 'handoff') {
+    await audit(deps, {
+      ts: new Date().toISOString(),
+      kind: 'handoff',
+      decision: 'handoff',
+      ...base,
+    })
+    deps.onEvent?.({
+      type: 'handoff',
+      toolUseId: use.id,
+      name: use.name,
+      handoff: verdict.handoff,
+    })
+    return {
+      block: handoffResult(use.id, use.name, verdict.handoff),
+    }
+  }
+
+  if (verdict.action === 'ask') {
+    const refusal = await askThroughPrompter(use, deps, verdict.request, base)
+    if (refusal)
+      return refusal
+  }
+
+  return executeTool(use, deps)
+}
+
+/** 走确认通道(UI/终端);返回 null 表示放行,否则是拒绝结果 */
+async function askThroughPrompter(
+  use: ToolUse,
+  deps: TurnDeps,
+  request: PermissionRequest,
+  base: Omit<AuditEvent, 'ts' | 'kind' | 'decision'>,
+): Promise<ToolOutcome | null> {
+  await audit(deps, {
+    ts: new Date().toISOString(),
+    kind: 'permission',
+    decision: 'ask',
+    ...base,
+  })
+  if (!deps.prompter) {
+    return {
+      block: errorResult(use.id, {
+        error: 'permission_denied',
+        tool: use.name,
+        reason: '本次运行没有可用的确认通道(无 UI 也无交互终端),需要用户显式放行',
+      }),
+    }
+  }
+  const decision = await deps.prompter.decide(request)
+  await audit(deps, {
+    ts: new Date().toISOString(),
+    kind: 'permission',
+    decision: decision.decision === 'allow'
+      ? 'allow'
+      : 'reject',
+    ...base,
+  })
+  if (decision.decision === 'allow')
+    return null
+  return {
+    block: errorResult(use.id, {
+      error: 'permission_denied',
+      tool: use.name,
+      reason: decision.reason ?? '用户拒绝了该操作',
+    }),
+  }
+}
+
+/** pre-hook → 执行 → post-hook */
+async function executeTool(use: ToolUse, deps: TurnDeps): Promise<ToolOutcome> {
   if (deps.hooks) {
     const pre = await deps.hooks.runPre(use.name, use.input)
     if (pre.action === 'deny') {
@@ -230,6 +340,20 @@ async function runToolUse(
   }
 }
 
+/** 移交用户执行:给模型的输出明确"别再自己干" */
+function handoffResult(toolUseId: string, name: string, handoff: Handoff): Extract<ContentBlock, { type: 'tool_result' }> {
+  return {
+    type: 'tool_result',
+    toolUseId,
+    isError: false,
+    output: JSON.stringify({
+      status: 'awaiting_user_execution',
+      tool: name,
+      handoff,
+      instruction: '该操作已按受控边界移交用户执行。不要重试,也不要换其他工具绕过;等用户回报结果后再继续。',
+    }),
+  }
+}
 function errorResult(
   toolUseId: string,
   payload: Record<string, unknown>,
@@ -242,9 +366,8 @@ function errorResult(
   }
 }
 
-function summarizeInput(input: unknown): string {
-  const s = JSON.stringify(input) ?? ''
-  return s.length > 200
-    ? `${s.slice(0, 200)}…`
-    : s
+async function audit(deps: TurnDeps, event: AuditEvent): Promise<void> {
+  if (!deps.audit)
+    return
+  await deps.audit.record(event)
 }

@@ -21,6 +21,7 @@ export const readFileTool = defineTool({
     path: z.string().min(1).describe('File path, absolute or relative to cwd'),
   }),
   requiredPermission: 'readonly',
+  sensitivity: 'reversible',
   async execute(input, ctx) {
     const target = isAbsolute(input.path)
       ? input.path

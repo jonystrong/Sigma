@@ -16,6 +16,7 @@ export function createToolSearchTool(registry: ToolRegistry): ToolSpec {
       query: z.string().min(1).describe('Keywords, e.g. "todo" or "web search"'),
     }),
     requiredPermission: 'readonly',
+    sensitivity: 'reversible',
     async execute(input) {
       const { loaded, candidates } = registry.searchAndLoad(input.query)
       return {

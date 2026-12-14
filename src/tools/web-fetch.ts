@@ -43,6 +43,7 @@ export const webFetchTool = defineTool({
     url: z.string().url().describe('Absolute URL to fetch'),
   }),
   requiredPermission: 'dangerFullAccess',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     let url: URL
     try {

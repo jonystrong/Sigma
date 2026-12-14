@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
@@ -52,6 +52,8 @@ export interface SigmaState {
   /** 当前正在执行的工具(spinner 文案用) */
   activeTool: string | null
   permission: { requestId: string, request: PermissionRequest } | null
+  /** 全自动授权申请:用户点"同意"才真正放开,拒绝则模式保持不变 */
+  grant: { requestId: string, detail: GrantRequestDetail } | null
   notices: Notice[]
   setupNeeded: boolean
   sidebarVisible: boolean
@@ -123,6 +125,7 @@ export const state = reactive<SigmaState>({
   busy: false,
   activeTool: null,
   permission: null,
+  grant: null,
   notices: [],
   setupNeeded: false,
   sidebarVisible: true,
@@ -1042,6 +1045,9 @@ function handleEvent(event: EngineEvent): void {
     case 'permission-request':
       viewOf(event.sessionId).permission = { requestId: event.requestId, request: event.request }
       break
+    case 'grant-request':
+      state.grant = { requestId: event.requestId, detail: event.detail }
+      break
   }
 }
 
@@ -1191,6 +1197,18 @@ export function removeAttachment(path: string): void {
 
 /** 切换权限模式:引擎侧会发 notice,这里同步本地状态并刷新快照 */
 export async function setPermissionMode(mode: PermissionMode): Promise<void> {
+  if (mode === 'allow') {
+    // 全自动只开在用户确认之后:这里只发起申请,不先改本地状态
+    try {
+      await sigma().setPermissionMode(mode)
+    }
+    catch (error) {
+      pushError(error instanceof Error
+        ? error.message
+        : String(error))
+    }
+    return
+  }
   try {
     await sigma().setPermissionMode(mode)
   }
@@ -1546,4 +1564,19 @@ export async function saveCredentials(authToken: string, baseURL: string): Promi
 export function resolvePermission(id: string, allow: boolean): void {
   state.permission = null
   sigma().resolvePermission(id, allow)
+}
+
+/** 答复全自动授权申请:同意后引擎才切到 allow,并带 30 分钟有效期 */
+export function resolveAutoModeGrant(id: string, allow: boolean, ttlMinutes?: number): void {
+  if (state.grant?.requestId === id)
+    state.grant = null
+  sigma().resolveAutoModeGrant(id, allow, ttlMinutes)
+  if (allow) {
+    state.permissionMode = 'allow'
+    pushNotice('warn', `全自动已开启(${ttlMinutes ?? 30} 分钟有效);不可逆操作仍需逐次确认`)
+  }
+  else {
+    pushNotice('info', '已拒绝全自动,权限模式保持不变')
+  }
+  void refreshSnapshot()
 }

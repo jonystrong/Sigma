@@ -20,6 +20,7 @@ export const editFileTool = defineTool({
     replaceAll: z.boolean().optional().describe('Replace every occurrence instead of requiring exactly one'),
   }),
   requiredPermission: 'workspaceWrite',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     const resolved = resolveInsideWorkspace(ctx, input.path)
     if (!resolved.ok) {

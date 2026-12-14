@@ -38,6 +38,7 @@ function stubContext(overrides: Partial<CommandContext> = {}): CommandContext {
     persistModel: async () => {},
     persistModelList: async () => {},
     modelCandidates: ['glm-5.3-flash', 'claude-opus-5-5'],
+    requestAutoMode: async () => {},
     ...overrides,
   }
 }

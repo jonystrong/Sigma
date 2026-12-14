@@ -1,3 +1,4 @@
+import type { AuditEvent } from '../governance/types'
 import type { HookRunner } from '../hooks/types'
 import type { MockTurn } from '../model/mock'
 import type { PermissionMode, PermissionPrompter, PermissionRequest } from '../permissions/types'
@@ -399,5 +400,53 @@ describe('runTurn', () => {
       output: 'policy violation',
       isError: true,
     })
+  })
+
+  it('不可逆动作不进执行路径:移交用户并留下 handoff 事件', async () => {
+    let executed = false
+    const destroyTool = defineTool({
+      name: 'destroy',
+      description: 'fake irreversible action',
+      schema: z.object({
+        target: z.string(),
+      }),
+      requiredPermission: 'dangerFullAccess',
+      sensitivity: 'irreversible',
+      async execute() {
+        executed = true
+        return { output: 'deleted' }
+      },
+    })
+    const auditEvents: AuditEvent[] = []
+    const { session, deps, events } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'd1',
+            name: 'destroy',
+            input: { target: '/' },
+          },
+        },
+        { text: '需要你来执行' },
+      ],
+      mode: 'dangerFullAccess',
+      tools: makeRegistry(echoTool, destroyTool),
+    })
+    deps.audit = {
+      record: async (event) => {
+        auditEvents.push(event)
+      },
+    }
+
+    await runTurn(session, '全部删掉', deps)
+
+    expect(executed).toBe(false)
+    const block = session.messages[2]?.content[0] as ToolResultBlock
+    expect(block.isError).toBe(false)
+    const payload = JSON.parse(block.output)
+    expect(payload).toMatchObject({ status: 'awaiting_user_execution', tool: 'destroy' })
+    expect(payload.handoff.command).toContain('destroy')
+    expect(events.some(e => e.type === 'handoff')).toBe(true)
+    expect(auditEvents.map(e => e.kind)).toContain('handoff')
   })
 })

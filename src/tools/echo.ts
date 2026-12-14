@@ -14,6 +14,7 @@ export const echoTool = defineTool({
     message: z.string().min(1).describe('Text to echo back'),
   }),
   requiredPermission: 'readonly',
+  sensitivity: 'reversible',
   async execute(input) {
     return { output: input.message }
   },

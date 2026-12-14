@@ -1,9 +1,14 @@
+/** 动作敏感度 / 移交指令:定义在治理层,这里只做转出,避免两处漂移 */
+import type { Handoff } from '../governance/types'
+
 export interface TokenUsage {
   inputTokens: number
   outputTokens: number
   cacheReadTokens?: number
   cacheCreationTokens?: number
 }
+
+export type { Handoff, Sensitivity } from '../governance/types'
 
 /** 文件变更状态:由写入类工具在 meta 中上报,仅供 UI 展示 diff,不进模型上下文 */
 export type FileChangeStatus = 'created' | 'modified' | 'deleted'
@@ -28,6 +33,7 @@ export type AgentEvent
     | { type: 'signature_delta', signature: string }
     | { type: 'tool_use', id: string, name: string, input: unknown }
     | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number, preview?: string, meta?: Record<string, unknown> }
+    | { type: 'handoff', toolUseId: string, name: string, handoff: Handoff }
     | { type: 'usage', usage: TokenUsage }
     | { type: 'message_stop' }
 

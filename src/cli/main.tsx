@@ -1,5 +1,6 @@
 import type { CommandContext } from '../commands'
 import type { TurnDeps } from '../core/loop'
+import type { AutoModeGrant } from '../governance/types'
 import type { PermissionMode } from '../permissions/types'
 import type { Session } from '../session/types'
 import type { ToolContext, ToolSpec } from '../tools/types'
@@ -15,7 +16,9 @@ import { DEFAULT_MODEL_CANDIDATES, loadConfig, saveConfig } from '../config/stor
 import { runTurn } from '../core/loop'
 import { UsageTracker } from '../core/usage'
 import { CREDENTIALS_EXAMPLE, loadCredentials, saveCredentials } from '../credentials/store'
+import { createGate } from '../governance/gate'
 import { connectMcpServer, parseMcpConfig } from '../mcp/client'
+import { FileMemoryStore } from '../memory/store'
 import { AnthropicClient, DEFAULT_MAX_TOKENS, DEFAULT_MODEL } from '../model/anthropic'
 import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { defaultSessionsDir, estimateTokens, listSessions, loadSessionFile, saveSession } from '../session/store'
@@ -26,6 +29,8 @@ import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
+import { createMemoryReadTool } from '../tools/memory-read'
+import { createMemorySearchTool } from '../tools/memory-search'
 import { nodeReplTool } from '../tools/node-repl'
 import { readFileTool } from '../tools/read-file'
 import { ToolRegistry } from '../tools/registry'
@@ -214,6 +219,9 @@ async function main(): Promise<void> {
   // registry 是可变对象,先建 deps 再往里注册工具,避免引用先后依赖;
   // clientRef 使 /login 重建的客户端同步作用于主循环、子代理与压缩摘要
   const registry = new ToolRegistry()
+  /** 记忆层:压缩归档 + 检索(CLI 与桌面共用同一套契约) */
+  const memory = new FileMemoryStore(join(homedir(), '.sigma', 'memory'))
+
   const deps: TurnDeps = {
     model: clientRef.current,
     modelId: model,
@@ -232,8 +240,18 @@ async function main(): Promise<void> {
       maxMessages: DEFAULT_MAX_MESSAGES,
       maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
       summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
+      memory,
     },
   }
+
+  // 终端版同样过边界门:敏感动作问 y/N,不可逆动作移交用户;全自动需二次确认
+  let cliGrant: AutoModeGrant | null = null
+  deps.gate = createGate({
+    getMode: () => deps.permissions.mode,
+    requiredFor: name => registry.requiredFor(name),
+    getGrant: () => cliGrant,
+    getCwd: () => deps.context.cwd,
+  })
 
   for (const tool of CORE_TOOLS)
     registry.register(tool)
@@ -246,6 +264,8 @@ async function main(): Promise<void> {
     maxTokens: DEFAULT_MAX_TOKENS,
   }))
   registry.register(createToolSearchTool(registry))
+  registry.register(createMemorySearchTool(memory))
+  registry.register(createMemoryReadTool(memory))
   deps.system = await buildSystemPrompt({
     cwd: context.cwd,
     toolNames: registry.names(),
@@ -326,6 +346,21 @@ async function main(): Promise<void> {
     modelCandidates: [
       ...(config.models ?? DEFAULT_MODEL_CANDIDATES),
     ],
+    requestAutoMode: async () => {
+      const answer = await store.ask('开启全自动?敏感工具将不再逐次确认(不可逆操作仍需你执行)(y/N)')
+      if (!answer.trim().toLowerCase().startsWith('y')) {
+        store.print('已取消,权限模式保持不变')
+        return
+      }
+      cliGrant = {
+        scope: 'session',
+        grantedBy: 'ui-confirm',
+        reason: '终端二次确认',
+        expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+      }
+      deps.permissions.mode = 'allow'
+      store.print('全自动已开启(30 分钟有效)')
+    },
   }
 
   const handleInput = async (text: string): Promise<boolean> => {

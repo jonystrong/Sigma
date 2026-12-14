@@ -2,7 +2,7 @@
  * window.sigma 桥的镜像类型:与 desktop/preload/index.ts 保持一致。
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
-import type { EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
+import type { EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
 import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
@@ -16,6 +16,7 @@ export type {
   EngineTurn,
   FileChange,
   FileChangeRecord,
+  GrantRequestDetail,
   ModelListInfo,
   ModelProfile,
   ModelProfilesInfo,
@@ -129,6 +130,7 @@ export interface SigmaBridge {
   switchModel: (id: string) => Promise<void>
   saveCredentials: (input: { authToken?: string, apiKey?: string, baseURL?: string }) => Promise<void>
   resolvePermission: (requestId: string, allow: boolean) => void
+  resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number) => void
   persist: () => Promise<void>
   onEngineEvent: (callback: (event: EngineEvent) => void) => () => void
 }

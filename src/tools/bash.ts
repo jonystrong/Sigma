@@ -24,6 +24,7 @@ export const bashTool = defineTool({
     timeoutMs: z.number().int().positive().max(MAX_TIMEOUT_MS).optional().describe('Kill the process after this many ms'),
   }),
   requiredPermission: 'dangerFullAccess',
+  sensitivity: 'sensitive',
   async execute(input, ctx) {
     const shell = process.env.SIGMA_SHELL || 'bash'
     const timeoutMs = Math.min(input.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)

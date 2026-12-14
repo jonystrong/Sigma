@@ -164,6 +164,7 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
   ipcMain.handle('sigma:set-fallback-model', (_event, id: string) => engine.setFallbackModel(id))
   ipcMain.handle('sigma:save-credentials', (_event, input: { authToken?: string, apiKey?: string, baseURL?: string }) => engine.saveCredentials(input))
   ipcMain.handle('sigma:resolve-permission', (_event, requestId: string, allow: boolean) => engine.resolvePermission(requestId, allow))
+  ipcMain.handle('sigma:resolve-auto-grant', (_event, requestId: string, allow: boolean, ttlMinutes?: number) => engine.resolveAutoModeGrant(requestId, allow, ttlMinutes))
   ipcMain.handle('sigma:persist', () => engine.persist())
   ipcMain.handle('sigma:run-command', (_event, raw: string) => engine.runCommand(raw))
   ipcMain.handle('sigma:get-permission-mode', () => engine.getPermissionMode())

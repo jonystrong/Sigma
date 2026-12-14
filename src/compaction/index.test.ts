@@ -1,4 +1,5 @@
 import type { AgentMessage } from '../core/types'
+import type { MemorySegment, MemoryStore } from '../memory/types'
 import type { Session } from '../session/types'
 import type { CompactionConfig } from './index'
 import { describe, expect, it } from 'vitest'
@@ -84,10 +85,44 @@ describe('findCompactionBoundary', () => {
 })
 
 describe('maybeAutoCompact', () => {
+  const archived: MemorySegment[] = []
+  const memory: MemoryStore = {
+    async archive(input) {
+      const segment: MemorySegment = {
+        id: `${input.sessionId}#0001`,
+        sessionId: input.sessionId,
+        seq: 1,
+        from: input.from,
+        to: input.to,
+        messageCount: input.to - input.from,
+        sha256: 'deadbeef',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        topic: '测试',
+        rawPath: '/tmp/0001-full.json',
+        bytes: 1,
+      }
+      archived.push(segment)
+      return segment
+    },
+    async saveSummary() {
+      return '/tmp/0001-summary.md'
+    },
+    async index() {
+      return [...archived]
+    },
+    async search() {
+      return []
+    },
+    async read() {
+      return []
+    },
+  }
+
   const config: CompactionConfig = {
     maxMessages: 8,
     maxInputTokens: 100,
     summarizer: new HeuristicSummarizer(),
+    memory,
   }
 
   it('does nothing below either threshold', async () => {
@@ -110,6 +145,17 @@ describe('maybeAutoCompact', () => {
     expect(await maybeAutoCompact(session, config, tracker)).toBe(false)
   })
 
+  it('没有记忆库就不压缩:宁可上下文变长,也不销毁原文', async () => {
+    const messages = Array.from({ length: 20 }, (_, i) => plainUser(`消息 ${i}`))
+    const session = makeSession(messages)
+    const tracker = new UsageTracker()
+    tracker.add({ inputTokens: 1000, outputTokens: 1 })
+
+    const noMemory: CompactionConfig = { ...config, memory: undefined }
+    expect(await maybeAutoCompact(session, noMemory, tracker)).toBe(false)
+    expect(session.messages).toHaveLength(20)
+  })
+
   it('compacts when both thresholds are met and keeps a valid prefix', async () => {
     const messages = [
       plainUser('读取并总结文件'),
@@ -125,9 +171,32 @@ describe('maybeAutoCompact', () => {
     expect(compacted).toBe(true)
     expect(session.messages[0]?.role).toBe('system')
     expect(session.messages[0]?.content[0]).toMatchObject({ type: 'text' })
-    expect(JSON.stringify(session.messages[0])).toContain('压缩')
+    const header = JSON.stringify(session.messages[0])
+    expect(header).toContain('压缩')
+    // 摘要里必须带归档指针,模型才知道去哪儿回查原文
+    expect(header).toContain('s#0001')
     expect(session.messages.length).toBeLessThan(messages.length)
     expect(session.messages[1]?.role).toBe('user')
+    expect(archived).toHaveLength(1)
+  })
+
+  it('归档失败则放弃压缩,上下文原样保留', async () => {
+    const messages = Array.from({ length: 20 }, (_, i) => plainUser(`消息 ${i}`))
+    const session = makeSession(messages)
+    const tracker = new UsageTracker()
+    tracker.add({ inputTokens: 1000, outputTokens: 1 })
+
+    const broken: CompactionConfig = {
+      ...config,
+      memory: {
+        ...memory,
+        archive: async () => {
+          throw new Error('disk full')
+        },
+      },
+    }
+    expect(await maybeAutoCompact(session, broken, tracker)).toBe(false)
+    expect(session.messages).toHaveLength(20)
   })
 
   it('returns false without config', async () => {
