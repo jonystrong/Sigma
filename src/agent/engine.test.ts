@@ -65,9 +65,11 @@ describe('agentEngine', () => {
     const result = await engine.sendMessage('打个招呼')
 
     expect(result.ok).toBe(true)
-    expect(events[0]).toEqual({ type: 'user-message', text: '打个招呼' })
+    expect(events[0]).toMatchObject({ type: 'user-message', text: '打个招呼' })
+    expect(events[0]).toHaveProperty('sessionId')
     expect(events.some(e => e.type === 'agent-event' && e.event.type === 'text_delta')).toBe(true)
-    expect(events.at(-1)?.type).toBe('busy')
+    expect(events.some(e => e.type === 'busy' && e.busy === true)).toBe(true)
+    expect(events.some(e => e.type === 'busy' && e.busy === false)).toBe(true)
     expect(events.filter(e => e.type === 'busy')).toHaveLength(2)
 
     const snapshot = engine.snapshot()
@@ -242,32 +244,25 @@ describe('agentEngine', () => {
     expect(grouped.find(s => s.id === firstId)?.cwd).toBe(dir)
   })
 
-  it('switching sessions aborts the in-flight turn so old tokens stop', async () => {
-    // 一个会挂起的模型流:发出首个 token 后等待中断信号,再检测是否被 abort。
-    // 用来验证切会话时旧回合被真正中断,而非继续往新会话视图 emit token。
-    let resolveFirstToken: (() => void) | null = null
-    const firstToken = new Promise<void>((resolve) => {
-      resolveFirstToken = resolve
-    })
-    let abortedSeen = false
-    const blockingClient: ModelClient = {
+  it('switching sessions does not abort the in-flight turn and keeps events scoped by session', async () => {
+    // 可控模型流:每回合先吐一个 token,再等待测试放行;流中断信号单独记录。
+    const gates: Array<() => void> = []
+    const aborted: boolean[] = []
+    const gatedClient: ModelClient = {
       async* stream(req) {
-        const delta: AgentEvent = { type: 'text_delta', text: '半截' }
-        yield delta
-        resolveFirstToken?.()
-        await firstToken
-        await new Promise<void>((resolve) => {
-          if (req.signal?.aborted) {
-            abortedSeen = true
-            resolve()
-            return
-          }
-          req.signal?.addEventListener('abort', () => {
-            abortedSeen = true
-            resolve()
-          }, { once: true })
+        const idx = gates.length
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => {
+          release = resolve
         })
-        // 中断后不再补发 message_stop,loop 会按中断契约收尾
+        gates.push(release)
+        const delta: AgentEvent = { type: 'text_delta', text: `chunk-${idx}` }
+        yield delta
+        await gate
+        if (req.signal?.aborted)
+          aborted[idx] = true
+        const stop: AgentEvent = { type: 'message_stop' }
+        yield stop
       },
     }
 
@@ -278,31 +273,147 @@ describe('agentEngine', () => {
       sessionsDir: dir,
       configPath: join(dir, 'config.json'),
       credentialsPath: join(dir, 'credentials.json'),
-      modelClient: blockingClient,
+      modelClient: gatedClient,
       toolSpecs: [],
       deferredToolSpecs: [],
     })
     engine.onEvent(event => events.push(event))
 
-    // 发一条消息,流会挂在首个 token 之后
-    const sending = engine.sendMessage('会挂起的提问')
-    await firstToken
+    // 会话 A 发起并在首个 token 后挂起
+    const sendingA = engine.sendMessage('会话A的提问')
+    const sessionA = engine.snapshot().sessionId
     await vi.waitFor(() => {
-      expect(events.filter(e => e.type === 'agent-event' && e.event.type === 'text_delta').length).toBe(1)
+      expect(gates.length).toBe(1)
     })
 
-    // 切到新会话:应先中断旧回合
+    // 切到新会话:不应中断 A
     await engine.newSession()
-    const result = await sending
+    const sessionB = engine.snapshot().sessionId
+    expect(sessionB).not.toBe(sessionA)
+    expect(engine.runningSessions()).toContain(sessionA)
 
-    expect(result.ok).toBe(false)
-    if (result.ok)
-      throw new Error('expected aborted turn')
-    expect(result.aborted).toBe(true)
-    expect(abortedSeen).toBe(true)
-    expect(engine.snapshot().messageCount).toBe(0)
-    // 中断后不应再有新的 text_delta(旧 token 不串台)
-    expect(events.filter(e => e.type === 'agent-event' && e.event.type === 'text_delta').length).toBe(1)
+    // A 仍在跑;放行后正常完成,且未被中断
+    gates[0]!()
+    const resultA = await sendingA
+    expect(resultA.ok).toBe(true)
+    expect(aborted[0]).toBeFalsy()
+    expect(engine.runningSessions()).not.toContain(sessionA)
+
+    // A 的所有事件都带 A 的 sessionId,不串进 B
+    const aEvents = events.filter(e => 'sessionId' in e && e.sessionId === sessionA)
+    expect(aEvents.some(e => e.type === 'user-message')).toBe(true)
+    expect(aEvents.some(e => e.type === 'agent-event' && e.event.type === 'text_delta')).toBe(true)
+    expect(events.some(e => e.type === 'focus-changed' && e.sessionId === sessionB)).toBe(true)
+
+    // 切回 A:复用内存态,消息数与完成前一致
+    await engine.resumeSession(sessionA)
+    expect(engine.snapshot().sessionId).toBe(sessionA)
+    expect(engine.snapshot().messageCount).toBe(2)
+  })
+
+  it('caps concurrent sessions at three and reports limitReached', async () => {
+    const gates: Array<() => void> = []
+    const gatedClient: ModelClient = {
+      async* stream() {
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        gates.push(release)
+        yield { type: 'text_delta', text: 'x' }
+        await gate
+        yield { type: 'message_stop' }
+      },
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-limit-'))
+    const events: EngineEvent[] = []
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: gatedClient,
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+    engine.onEvent(event => events.push(event))
+
+    const pending: Array<Promise<unknown>> = []
+    for (let i = 0; i < 3; i++) {
+      if (i > 0)
+        await engine.newSession()
+      pending.push(engine.sendMessage(`第${i}个会话`))
+    }
+    await vi.waitFor(() => {
+      expect(gates.length).toBe(3)
+    })
+    expect(engine.runningSessions()).toHaveLength(3)
+
+    // 第 4 个会话发起被拒,并给出提示
+    await engine.newSession()
+    const blocked = await engine.sendMessage('第4个会话')
+    expect(blocked.ok).toBe(false)
+    if (blocked.ok)
+      throw new Error('expected limit reached')
+    expect(blocked.limitReached).toBe(true)
+    expect(events.some(e => e.type === 'notice' && e.level === 'warn')).toBe(true)
+
+    gates.forEach(release => release())
+    await Promise.all(pending)
+    expect(engine.runningSessions()).toHaveLength(0)
+  })
+
+  it('aborts only the targeted session, leaving other running sessions untouched', async () => {
+    const gates: Array<() => void> = []
+    const gatedClient: ModelClient = {
+      async* stream(req) {
+        let release!: () => void
+        const gate = new Promise<void>((resolve) => {
+          release = resolve
+        })
+        gates.push(release)
+        yield { type: 'text_delta', text: 'x' }
+        // 放行或中断任一发生即结束流;中断时不补 message_stop,按契约丢弃半截
+        await Promise.race([
+          gate,
+          new Promise<void>((resolve) => {
+            req.signal?.addEventListener('abort', () => resolve(), { once: true })
+          }),
+        ])
+        if (req.signal?.aborted)
+          return
+        yield { type: 'message_stop' }
+      },
+    }
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-abort-'))
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: gatedClient,
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    const a = engine.sendMessage('A')
+    const sessionA = engine.snapshot().sessionId
+    await vi.waitFor(() => expect(gates.length).toBe(1))
+    await engine.newSession()
+    const b = engine.sendMessage('B')
+    const sessionB = engine.snapshot().sessionId
+    await vi.waitFor(() => expect(gates.length).toBe(2))
+
+    // 只中断 A,B 仍在运行
+    engine.abort(sessionA)
+    const resultA = await a
+    expect(resultA.ok).toBe(false)
+    expect(engine.runningSessions()).toContain(sessionB)
+    expect(engine.runningSessions()).not.toContain(sessionA)
+
+    gates[1]!()
+    const resultB = await b
+    expect(resultB.ok).toBe(true)
   })
 })
 

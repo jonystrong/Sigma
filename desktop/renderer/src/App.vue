@@ -25,11 +25,13 @@ onMounted(() => {
       <Sidebar v-if="state.sidebarVisible" />
       <div class="chat-col">
         <ChatHeader />
+        <!-- 滚动容器撑满对话列:滚动条贴列右缘,内容限宽下沉到 ChatLog 内部 -->
         <div class="chat-body">
-          <div class="chat-inner">
-            <ChatLog />
-            <Composer />
-          </div>
+          <ChatLog />
+        </div>
+        <!-- 输入区保留限宽居中,与聊天内容对齐 -->
+        <div class="chat-inner">
+          <Composer />
         </div>
       </div>
       <ToolSidebar v-if="state.toolbarVisible" />
@@ -60,22 +62,22 @@ onMounted(() => {
   min-height: 0;
 }
 
-/* 对话区外层:锚点栏相对它定位,避开 chat-inner 的限宽 */
+/* 对话区:撑满列宽,滚动条贴对话列右缘,锚点相对它定位 */
 .chat-body {
   display: flex;
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
 
-/* 对话区限宽居中:宽窗口下行长可控,滚动条贴列边缘 */
+/* 输入区限宽居中:与聊天内容对齐,不参与滚动 */
 .chat-inner {
   display: flex;
   flex-direction: column;
-  flex: 1;
+  flex-shrink: 0;
   width: 100%;
   max-width: 960px;
   margin: 0 auto;
-  min-height: 0;
 }
 </style>

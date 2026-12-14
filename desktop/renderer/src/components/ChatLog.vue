@@ -21,6 +21,7 @@ const FRAMES = [
   '⠏',
 ]
 
+const logWrapEl = ref<HTMLElement | null>(null)
 const logEl = ref<HTMLElement | null>(null)
 const frame = ref(0)
 let timer: ReturnType<typeof setInterval> | null = null
@@ -116,7 +117,7 @@ const entryGroups = computed<TurnGroup[]>(() => {
   return groups
 })
 
-/* ── 锚点栏:窗口最右侧居中的短横杠列,悬浮显示详情,点击直达该轮 ─ */
+/* ── 锚点栏:对话列最右侧居中的短横杠列,悬浮显示详情,点击直达该轮 ─ */
 
 const previewEl = ref<HTMLElement | null>(null)
 
@@ -125,7 +126,7 @@ const activeTurn = ref<number | null>(null)
 
 /** 悬浮预览中的轮次 */
 const hoverTurn = ref<number | null>(null)
-/** 预览浮层的视口坐标(px):锚点栏 fixed 贴窗口右缘,浮层据此定位 */
+/** 预览浮层相对 log-wrap 的坐标(px):锚点 absolute 贴对话列右缘,浮层据此定位 */
 const hoverTop = ref(0)
 const hoverLeft = ref(0)
 /** 跳转高亮中的轮次(短暂) */
@@ -196,15 +197,19 @@ function jumpToTurn(turn: number): void {
   }, 1400)
 }
 
-/** 悬浮锚点:记录视口位置并弹出该轮详情预览 */
+/** 悬浮锚点:记录相对 log-wrap 的位置并弹出该轮详情预览 */
 function onRailEnter(turn: EngineTurn, ev: MouseEvent): void {
   if (hoverTimer != null) {
     clearTimeout(hoverTimer)
     hoverTimer = null
   }
+  const wrap = logWrapEl.value
+  if (!wrap)
+    return
   const br = (ev.currentTarget as HTMLElement).getBoundingClientRect()
-  hoverTop.value = br.top + br.height / 2
-  hoverLeft.value = br.left
+  const wr = wrap.getBoundingClientRect()
+  hoverTop.value = br.top - wr.top + br.height / 2
+  hoverLeft.value = br.left - wr.left
   hoverTurn.value = turn.index
   void nextTick(clampPreview)
 }
@@ -227,18 +232,19 @@ function onPreviewEnter(): void {
   }
 }
 
-/** 预览浮层垂直居中于锚点,贴锚点左侧;越界时收进视口内 */
+/** 预览浮层垂直居中于锚点,贴锚点左侧;越界时收进对话区内 */
 function clampPreview(): void {
   const pop = previewEl.value
-  if (!pop)
+  const wrap = logWrapEl.value
+  if (!pop || !wrap)
     return
   const half = pop.offsetHeight / 2
-  const vh = window.innerHeight
+  const h = wrap.clientHeight
   hoverTop.value = Math.min(
     Math.max(hoverTop.value, half + 8),
-    Math.max(half + 8, vh - half - 8),
+    Math.max(half + 8, h - half - 8),
   )
-  // 浮层宽度取自身实际宽度,放到锚点左缘再留 10px 间隙;左侧空间不足则贴视口边
+  // 浮层宽度取自身实际宽度,放到锚点左缘再留 10px 间隙;左侧空间不足则贴对话区左缘
   const gap = 10
   const left = hoverLeft.value - pop.offsetWidth - gap
   hoverLeft.value = Math.max(8, left)
@@ -305,81 +311,84 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
 </script>
 
 <template>
-  <div class="log-wrap">
+  <div ref="logWrapEl" class="log-wrap">
     <div ref="logEl" class="log">
-      <div v-if="credBanner" class="cred-banner">
-        {{ credBanner }}
-      </div>
-      <template v-for="(g, gi) in entryGroups" :key="gi">
-        <div
-          class="turn-group"
-          :class="{ flash: g.turn != null && flashTurn === g.turn }"
-          :data-turn="g.turn ?? undefined"
-        >
-          <div v-if="g.turn != null" class="turn-head">
-            <button class="turn-mark" :title="`定位第 ${g.turn} 轮`" @click="jumpToTurn(g.turn!)">
-              #{{ g.turn }}
-            </button>
-            <span v-if="!state.busy" class="turn-actions">
-              <button
-                class="ta-btn"
-                :class="{ confirm: armedRewind === g.turn }"
-                title="撤回本轮及之后的对话(会话回滚,需二次确认)"
-                @click="armedRewind === g.turn ? doRewind(g.turn!) : (armedRewind = g.turn!)"
-              >
-                {{ armedRewind === g.turn ? '确认撤回?' : '↺ 撤回' }}
-              </button>
-              <button class="ta-btn" title="以本轮为起点新建分支会话(保留内容与记忆)" @click="doFork(g.turn!)">
-                ⑂ 分支
-              </button>
-            </span>
-          </div>
-          <template v-for="(e, ei) in g.entries" :key="ei">
-            <div v-if="e.kind === 'user'" class="entry user">
-              <span class="prefix">❯ </span><span class="pre">{{ e.text }}</span>
-            </div>
-            <div v-else-if="e.kind === 'assistant'" class="entry assistant">
-              <MarkdownBlock :text="e.text" />
-            </div>
-            <div v-else-if="e.kind === 'thinking'" class="entry thinking pre">
-              <span class="prefix">… </span>{{ e.text }}
-            </div>
-            <div v-else-if="isTool(e)" class="entry tool">
-              <span class="tool-name">· {{ e.name }}</span>
-              <span v-if="e.inputPreview" class="tool-input"> {{ e.inputPreview }}</span>
-            </div>
-            <div v-else-if="e.kind === 'toolResult'" class="entry tool-result" :class="e.ok ? 'ok' : 'fail'">
-              {{ e.ok ? '  ✓' : '  ✗' }} {{ e.name }} · {{ e.duration }}<span v-if="e.preview"> · {{ e.preview }}</span>
-            </div>
-            <div v-else-if="e.kind === 'summary'" class="entry summary">
-              ── {{ e.text }} ──
-            </div>
-            <div v-else-if="e.kind === 'error'" class="entry error">
-              [错误] {{ e.text }}
-            </div>
-            <div v-else class="entry info pre">
-              {{ e.text }}
-            </div>
-          </template>
+      <!-- 内容限宽居中:滚动容器撑满对话列,滚动条贴对话列右缘 -->
+      <div class="log-inner">
+        <div v-if="credBanner" class="cred-banner">
+          {{ credBanner }}
         </div>
-      </template>
-      <div v-if="liveVisible" class="live">
-        <div v-if="state.streaming.thinking" class="live-thinking pre">
-          {{ state.streaming.thinking }}
-        </div>
-        <template v-if="state.streaming.text">
-          <MarkdownBlock v-if="liveSplit.stable" class="live-text" :text="liveSplit.stable" />
-          <div class="live-text pre">
-            {{ liveSplit.tail }}
+        <template v-for="(g, gi) in entryGroups" :key="gi">
+          <div
+            class="turn-group"
+            :class="{ flash: g.turn != null && flashTurn === g.turn }"
+            :data-turn="g.turn ?? undefined"
+          >
+            <div v-if="g.turn != null" class="turn-head">
+              <button class="turn-mark" :title="`定位第 ${g.turn} 轮`" @click="jumpToTurn(g.turn!)">
+                #{{ g.turn }}
+              </button>
+              <span v-if="!state.busy" class="turn-actions">
+                <button
+                  class="ta-btn"
+                  :class="{ confirm: armedRewind === g.turn }"
+                  title="撤回本轮及之后的对话(会话回滚,需二次确认)"
+                  @click="armedRewind === g.turn ? doRewind(g.turn!) : (armedRewind = g.turn!)"
+                >
+                  {{ armedRewind === g.turn ? '确认撤回?' : '↺ 撤回' }}
+                </button>
+                <button class="ta-btn" title="以本轮为起点新建分支会话(保留内容与记忆)" @click="doFork(g.turn!)">
+                  ⑂ 分支
+                </button>
+              </span>
+            </div>
+            <template v-for="(e, ei) in g.entries" :key="ei">
+              <div v-if="e.kind === 'user'" class="entry user">
+                <span class="prefix">❯ </span><span class="pre">{{ e.text }}</span>
+              </div>
+              <div v-else-if="e.kind === 'assistant'" class="entry assistant">
+                <MarkdownBlock :text="e.text" />
+              </div>
+              <div v-else-if="e.kind === 'thinking'" class="entry thinking pre">
+                <span class="prefix">… </span>{{ e.text }}
+              </div>
+              <div v-else-if="isTool(e)" class="entry tool">
+                <span class="tool-name">· {{ e.name }}</span>
+                <span v-if="e.inputPreview" class="tool-input"> {{ e.inputPreview }}</span>
+              </div>
+              <div v-else-if="e.kind === 'toolResult'" class="entry tool-result" :class="e.ok ? 'ok' : 'fail'">
+                {{ e.ok ? '  ✓' : '  ✗' }} {{ e.name }} · {{ e.duration }}<span v-if="e.preview"> · {{ e.preview }}</span>
+              </div>
+              <div v-else-if="e.kind === 'summary'" class="entry summary">
+                ── {{ e.text }} ──
+              </div>
+              <div v-else-if="e.kind === 'error'" class="entry error">
+                [错误] {{ e.text }}
+              </div>
+              <div v-else class="entry info pre">
+                {{ e.text }}
+              </div>
+            </template>
           </div>
         </template>
-        <div v-if="state.busy" class="spinner">
-          {{ spinnerText }}
+        <div v-if="liveVisible" class="live">
+          <div v-if="state.streaming.thinking" class="live-thinking pre">
+            {{ state.streaming.thinking }}
+          </div>
+          <template v-if="state.streaming.text">
+            <MarkdownBlock v-if="liveSplit.stable" class="live-text" :text="liveSplit.stable" />
+            <div class="live-text pre">
+              {{ liveSplit.tail }}
+            </div>
+          </template>
+          <div v-if="state.busy" class="spinner">
+            {{ spinnerText }}
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- 窗口最右侧居中的锚点栏:短横杠指示各轮,当前轮高亮,悬浮预览,点击直达 -->
+    <!-- 对话列最右侧居中的锚点栏:短横杠指示各轮,当前轮高亮,悬浮预览,点击直达 -->
     <aside v-if="state.turns.length > 0" class="turn-rail">
       <button
         v-for="t in state.turns"
@@ -432,9 +441,15 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
 .log {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 20px 12px;
   min-width: 0;
   min-height: 0;
+}
+
+/* 内容限宽居中,宽度与输入区一致;左右 padding 保留阅读留白 */
+.log-inner {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 16px 20px 12px;
 }
 
 .cred-banner {
@@ -594,10 +609,10 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
   margin-top: 4px;
 }
 
-/* ── 锚点栏:贴窗口最右侧、垂直居中的短横杠列 ─────────────── */
+/* ── 锚点栏:贴对话列最右侧、垂直居中的短横杠列 ─────────────── */
 
 .turn-rail {
-  position: fixed;
+  position: absolute;
   right: 10px;
   top: 50%;
   transform: translateY(-50%);
@@ -606,7 +621,7 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
   flex-direction: column;
   align-items: center;
   gap: 3px;
-  max-height: calc(100vh - 32px);
+  max-height: calc(100% - 32px);
   padding: 6px 4px;
   overflow-y: auto;
 }
@@ -652,9 +667,9 @@ function isTool(e: ChatEntry): e is Extract<ChatEntry, { kind: 'tool' }> {
   opacity: 1;
 }
 
-/* 悬浮详情浮层:贴锚点左侧垂直居中,视口坐标由 clampPreview 收进屏幕内 */
+/* 悬浮详情浮层:贴锚点左侧垂直居中,相对坐标由 clampPreview 收进对话区内 */
 .rail-preview {
-  position: fixed;
+  position: absolute;
   top: 0;
   left: 0;
   z-index: 30;

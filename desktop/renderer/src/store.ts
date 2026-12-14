@@ -1,4 +1,4 @@
-import type { AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
 import { computed, reactive } from 'vue'
 import { sigma } from './sigma'
 
@@ -73,6 +73,22 @@ export interface SigmaState {
   groupMeta: GroupMetaMap
   /** 收起状态的组(按工作目录记),localStorage 持久化 */
   collapsedGroups: string[]
+  /** 正在进行中的会话 id 列表(后台会话仍在输出时用于侧栏标记) */
+  runningSessionIds: string[]
+  /** 当前显示会话中正在积累的轮次序号(事件流写入用) */
+  pendingTurn: number | null
+}
+
+/** 单个会话的可变视图状态:与 state 同构的字段子集,后台会话各自缓存一份 */
+interface SessionView {
+  entries: ChatEntry[]
+  turns: EngineTurn[]
+  streaming: { thinking: string, text: string }
+  busy: boolean
+  activeTool: string | null
+  permission: { requestId: string, request: PermissionRequest } | null
+  totals: { inputTokens: number, outputTokens: number }
+  pendingTurn: number | null
 }
 
 export const state = reactive<SigmaState>({
@@ -104,7 +120,81 @@ export const state = reactive<SigmaState>({
   totals: { inputTokens: 0, outputTokens: 0 },
   groupMeta: {},
   collapsedGroups: [],
+  runningSessionIds: [],
+  pendingTurn: null,
 })
+
+/**
+ * 后台会话的视图缓存。每个会话独立保存日志/流式/轮次/用量,
+ * 切到别的会话时不清空当前会话的状态,切回来时原样恢复。
+ */
+const sessionViews = new Map<string, SessionView>()
+
+/** 当前展示的会话 id(与 state.snapshot?.sessionId 同步) */
+let activeSessionId = ''
+
+function blankView(): SessionView {
+  return {
+    entries: [],
+    turns: [],
+    streaming: { thinking: '', text: '' },
+    busy: false,
+    activeTool: null,
+    permission: null,
+    totals: { inputTokens: 0, outputTokens: 0 },
+    pendingTurn: null,
+  }
+}
+
+/** 取得某会话的视图:当前会话直接操作 state,后台会话走缓存 */
+function viewOf(sessionId: string): SessionView {
+  if (sessionId === activeSessionId)
+    return state as SessionView
+  let view = sessionViews.get(sessionId)
+  if (!view) {
+    view = blankView()
+    sessionViews.set(sessionId, view)
+  }
+  return view
+}
+
+/** 当前显示的会话 id */
+function currentSessionId(): string {
+  return state.snapshot?.sessionId ?? activeSessionId
+}
+
+/** 从 state 抽取当前会话视图并存入缓存(切换前调用) */
+function cacheCurrentView(): void {
+  if (!activeSessionId)
+    return
+  sessionViews.set(activeSessionId, {
+    entries: state.entries,
+    turns: state.turns,
+    streaming: { ...state.streaming },
+    busy: state.busy,
+    activeTool: state.activeTool,
+    permission: state.permission,
+    totals: { ...state.totals },
+    pendingTurn: state.pendingTurn,
+  })
+}
+
+/** 把某会话缓存的视图写回 state(切换后调用);没有缓存则清空等待 loadHistory */
+function restoreView(sessionId: string): void {
+  const view = sessionViews.get(sessionId)
+  state.entries = view?.entries ?? []
+  state.turns = view?.turns ?? []
+  state.streaming = view
+    ? { ...view.streaming }
+    : { thinking: '', text: '' }
+  state.busy = view?.busy ?? false
+  state.activeTool = view?.activeTool ?? null
+  state.permission = view?.permission ?? null
+  state.totals = view
+    ? { ...view.totals }
+    : { inputTokens: 0, outputTokens: 0 }
+  state.pendingTurn = view?.pendingTurn ?? null
+}
 
 /** composer 双向绑定助手 */
 export const composerInput = computed<string>({
@@ -305,23 +395,23 @@ export function persistToolbarWidth(): void {
   localStorage.setItem(TOOLBAR_WIDTH_KEY, String(state.toolbarWidth))
 }
 
-function pushEntry(entry: ChatEntry): void {
-  state.entries.push(entry)
+function pushEntry(entry: ChatEntry, view: SessionView = state): void {
+  view.entries.push(entry)
 }
 
-function pushError(text: string): void {
-  pushEntry({ kind: 'error', text })
+function pushError(text: string, view: SessionView = state): void {
+  pushEntry({ kind: 'error', text }, view)
 }
 
 /** 引擎通知/UI 主动通知共用入口:进 notices 队列,同时作为 info/error 条目上屏 */
-function pushNotice(level: Notice['level'], text: string): void {
+function pushNotice(level: Notice['level'], text: string, view: SessionView = state): void {
   state.notices.push({ level, text })
   pushEntry({
     kind: level === 'error'
       ? 'error'
       : 'info',
     text,
-  })
+  }, view)
 }
 
 /** 折叠空白并截断到 max 字符 */
@@ -338,26 +428,23 @@ function formatDuration(ms: number): string {
     : `${(ms / 1000).toFixed(1)}s`
 }
 
-/** 进行中的轮次序号:user-message 开新轮时推进,轮内条目据此打标 */
-let pendingTurn: number | null = null
-
 /** 把流式片段落盘为条目:thinking 在前,assistant 在后,顺序不可换 */
-function flushStreaming(): void {
-  const { thinking, text } = state.streaming
-  const turn = pendingTurn ?? undefined
+function flushStreaming(view: SessionView = state): void {
+  const { thinking, text } = view.streaming
+  const turn = view.pendingTurn ?? undefined
   if (thinking)
-    pushEntry({ kind: 'thinking', text: thinking, turn })
+    pushEntry({ kind: 'thinking', text: thinking, turn }, view)
   if (text)
-    pushEntry({ kind: 'assistant', text, turn })
-  state.streaming.thinking = ''
-  state.streaming.text = ''
+    pushEntry({ kind: 'assistant', text, turn }, view)
+  view.streaming.thinking = ''
+  view.streaming.text = ''
 }
 
 /** 丢弃半截流式片段(中断/错误按契约不保留) */
-function discardStreaming(): void {
-  state.streaming.thinking = ''
-  state.streaming.text = ''
-  state.activeTool = null
+function discardStreaming(view: SessionView = state): void {
+  view.streaming.thinking = ''
+  view.streaming.text = ''
+  view.activeTool = null
 }
 
 /** 把会话消息还原成日志条目:切换/恢复会话后日志区不再是空白;条目带所属轮次 */
@@ -425,27 +512,36 @@ function sumMessageUsage(messages: AgentMessage[]): { inputTokens: number, outpu
   return totals
 }
 
-async function loadHistory(): Promise<void> {
+/** 从引擎拉取指定会话的完整历史,写入对应视图(当前会话走 state) */
+async function loadHistory(sessionId?: string): Promise<void> {
+  const id = sessionId ?? currentSessionId()
+  const view = viewOf(id)
+  // 装载期间的实时事件(新回合)优先:已有进行中轮次就不再用磁盘历史覆盖
+  const liveTurn = view.pendingTurn
   try {
     const [messages, turns] = await Promise.all([
-      sigma().history(),
-      sigma().listTurns(),
+      sigma().history(id),
+      sigma().listTurns(id),
     ])
-    state.entries = historyToEntries(messages, turns)
-    state.turns = turns
-    state.totals = sumMessageUsage(messages)
+    if (liveTurn != null)
+      return
+    view.entries = historyToEntries(messages, turns)
+    view.turns = turns
+    view.totals = sumMessageUsage(messages)
+    view.pendingTurn = null
   }
   catch (error) {
     pushError(error instanceof Error
       ? error.message
-      : String(error))
+      : String(error), view)
   }
 }
 
 /** 刷新轮次列表(锚点大纲栏);辅助功能,失败不打扰主流程 */
-async function refreshTurns(): Promise<void> {
+async function refreshTurns(sessionId?: string): Promise<void> {
+  const id = sessionId ?? currentSessionId()
   try {
-    state.turns = await sigma().listTurns()
+    viewOf(id).turns = await sigma().listTurns(id)
   }
   catch {
     // 锚点数据滞后一拍无妨
@@ -485,8 +581,8 @@ export async function openSearchHit(hit: SessionSearchHit): Promise<void> {
   await resumeSession(hit.sessionId)
 }
 
-async function refreshSnapshot(): Promise<void> {
-  state.snapshot = await sigma().snapshot()
+async function refreshSnapshot(sessionId?: string): Promise<void> {
+  state.snapshot = await sigma().snapshot(sessionId)
 }
 
 export async function refreshSessions(): Promise<void> {
@@ -584,111 +680,134 @@ export async function fetchModels(baseURL: string, apiKey: string): Promise<stri
   return await sigma().fetchProviderModels({ baseURL, apiKey })
 }
 
+/** 把一个 agent 增量事件写入其所属会话的视图 */
+function applyAgentEvent(e: AgentEvent, view: SessionView): void {
+  const turn = view.pendingTurn ?? undefined
+  switch (e.type) {
+    case 'text_delta':
+      view.streaming.text += e.text
+      break
+    case 'thinking_delta':
+      view.streaming.thinking += e.text
+      break
+    case 'tool_use':
+      flushStreaming(view)
+      view.activeTool = e.name
+      pushEntry({
+        kind: 'tool',
+        name: e.name,
+        inputPreview: preview(JSON.stringify(e.input) ?? ''),
+        turn,
+      }, view)
+      break
+    case 'tool_result':
+      view.activeTool = null
+      pushEntry({
+        kind: 'toolResult',
+        name: e.name,
+        ok: !e.isError,
+        duration: formatDuration(e.durationMs),
+        preview: preview(e.preview ?? ''),
+        turn,
+      }, view)
+      break
+    case 'usage':
+      view.totals.inputTokens += e.usage.inputTokens
+      view.totals.outputTokens += e.usage.outputTokens
+      break
+    case 'message_stop':
+      flushStreaming(view)
+      break
+  }
+}
+
+/** 切换当前显示视图:缓存旧会话、恢复目标会话;后台 runner 不受影响 */
+function focusView(sessionId: string): void {
+  if (activeSessionId && activeSessionId !== sessionId)
+    cacheCurrentView()
+  activeSessionId = sessionId
+  restoreView(sessionId)
+  disarmRemoveSession()
+  void refreshSnapshot()
+  void refreshSessions()
+  // 无缓存(首次打开)时装载历史;有缓存则直接显示(含未完成输出)
+  if (!sessionViews.has(sessionId)) {
+    void loadHistory(sessionId).then(() => {
+      void refreshTurns(sessionId)
+    })
+  }
+}
+
 function handleEvent(event: EngineEvent): void {
   switch (event.type) {
-    case 'user-message':
-      pendingTurn = state.turns.length + 1
-      pushEntry({ kind: 'user', text: event.text, turn: pendingTurn })
-      break
-    case 'agent-event': {
-      const e = event.event
-      const turn = pendingTurn ?? undefined
-      switch (e.type) {
-        case 'text_delta':
-          state.streaming.text += e.text
-          break
-        case 'thinking_delta':
-          state.streaming.thinking += e.text
-          break
-        case 'tool_use':
-          flushStreaming()
-          state.activeTool = e.name
-          pushEntry({
-            kind: 'tool',
-            name: e.name,
-            inputPreview: preview(JSON.stringify(e.input) ?? ''),
-            turn,
-          })
-          break
-        case 'tool_result':
-          state.activeTool = null
-          pushEntry({
-            kind: 'toolResult',
-            name: e.name,
-            ok: !e.isError,
-            duration: formatDuration(e.durationMs),
-            preview: preview(e.preview ?? ''),
-            turn,
-          })
-          break
-        case 'usage':
-          state.totals.inputTokens += e.usage.inputTokens
-          state.totals.outputTokens += e.usage.outputTokens
-          break
-        case 'message_stop':
-          flushStreaming()
-          break
-      }
-      break
-    }
-    case 'turn-end': {
-      const s = event.summary
-      pushEntry({
-        kind: 'summary',
-        text: `迭代 ${s.iterations} 轮 · in ${s.usage.inputTokens} / out ${s.usage.outputTokens} · 累计 in ${state.totals.inputTokens} / out ${state.totals.outputTokens}${s.autoCompacted ? ' · 已压缩上下文' : ''}`,
-      })
-      void refreshTurns()
-      void refreshSnapshot()
-      void refreshSessions()
-      break
-    }
-    case 'turn-error':
-      discardStreaming()
-      pushError(event.message)
-      if (event.auth === true)
-        state.setupNeeded = true
-      // 中断也会留下无回复的轮次,锚点列表同步一拍
-      void refreshTurns()
-      break
-    case 'busy':
-      state.busy = event.busy
-      if (!event.busy) {
-        discardStreaming()
-        // 回合已结束仍未答复的权限弹窗视为过期(abort 会 cancelAll)
-        state.permission = null
-      }
-      break
-    case 'permission-request':
-      state.permission = { requestId: event.requestId, request: event.request }
-      break
     case 'notice':
+      // 全局通知进当前显示的会话日志
       pushNotice(event.level, event.text)
       break
+    case 'running-sessions':
+      state.runningSessionIds = event.sessionIds
+      break
+    case 'focus-changed':
+      focusView(event.sessionId)
+      break
     case 'session-changed': {
-      // 首条消息生成标题时也会走这里:同会话只更新标题,不能清空刚上屏的日志
-      const switching = state.snapshot?.sessionId !== event.sessionId
-      if (state.snapshot) {
-        state.snapshot.sessionId = event.sessionId
+      // 元数据更新(标题/消息数/token)。首条消息生成标题也走这里,
+      // 可能属于后台会话,不能据此切换当前视图;切换由 focus-changed 负责。
+      const id = event.sessionId
+      if (id === currentSessionId() && state.snapshot) {
+        state.snapshot.sessionId = id
         state.snapshot.title = event.title
         state.snapshot.messageCount = event.messageCount
         state.snapshot.contextTokens = event.contextTokens
       }
-      if (switching) {
-        state.entries.length = 0
-        state.turns = []
-        pendingTurn = null
-        discardStreaming()
-        state.totals.inputTokens = 0
-        state.totals.outputTokens = 0
-        disarmRemoveSession()
-        // 切到别的会话:把它的历史装载回来,否则日志区是空的(搜索也就什么都搜不到)
-        void loadHistory()
-      }
-      // 命令(/model 等)只换状态不换会话,快照同样需要刷新
-      void refreshSnapshot()
       void refreshSessions()
       break
     }
+    case 'user-message': {
+      const view = viewOf(event.sessionId)
+      view.pendingTurn = view.turns.length + 1
+      pushEntry({ kind: 'user', text: event.text, turn: view.pendingTurn }, view)
+      break
+    }
+    case 'agent-event':
+      applyAgentEvent(event.event, viewOf(event.sessionId))
+      break
+    case 'turn-end': {
+      const view = viewOf(event.sessionId)
+      const s = event.summary
+      pushEntry({
+        kind: 'summary',
+        text: `迭代 ${s.iterations} 轮 · in ${s.usage.inputTokens} / out ${s.usage.outputTokens} · 累计 in ${view.totals.inputTokens} / out ${view.totals.outputTokens}${s.autoCompacted ? ' · 已压缩上下文' : ''}`,
+      }, view)
+      void refreshTurns(event.sessionId)
+      if (event.sessionId === currentSessionId())
+        void refreshSnapshot()
+      void refreshSessions()
+      break
+    }
+    case 'turn-error': {
+      const view = viewOf(event.sessionId)
+      discardStreaming(view)
+      pushError(event.message, view)
+      if (event.auth === true)
+        state.setupNeeded = true
+      // 中断也会留下无回复的轮次,锚点列表同步一拍
+      void refreshTurns(event.sessionId)
+      break
+    }
+    case 'busy': {
+      const view = viewOf(event.sessionId)
+      view.busy = event.busy
+      if (!event.busy) {
+        discardStreaming(view)
+        // 回合已结束仍未答复的权限弹窗视为过期(abort 会 cancelAll)
+        view.permission = null
+      }
+      break
+    }
+    case 'permission-request':
+      viewOf(event.sessionId).permission = { requestId: event.requestId, request: event.request }
+      break
   }
 }
 
@@ -718,7 +837,11 @@ async function loadPermissionMode(): Promise<void> {
 export async function bootstrap(): Promise<void> {
   connectEvents()
   await refreshSnapshot()
+  // 以引擎当前会话作为初始显示视图,并装载其历史
+  activeSessionId = state.snapshot?.sessionId ?? ''
+  await loadHistory(activeSessionId)
   await Promise.all([
+    runningSessions(),
     loadModels(),
     refreshSessions(),
     loadProfiles(),
@@ -727,6 +850,16 @@ export async function bootstrap(): Promise<void> {
   ])
   if (state.snapshot && !state.snapshot.authConfigured)
     state.credentialsDialogVisible = true
+}
+
+/** 拉取引擎侧正在运行的会话列表(启动同步 + 事件驱动之外的兜底) */
+export async function runningSessions(): Promise<void> {
+  try {
+    state.runningSessionIds = await sigma().runningSessions()
+  }
+  catch {
+    // 运行列表仅用于侧栏标记,失败不影响主流程
+  }
 }
 
 /** 把附件拼成文本块追加在输入之后:每个附件一个 fenced code block */
@@ -745,11 +878,18 @@ export async function sendMessage(text: string): Promise<void> {
   if (state.busy || (!text.trim() && state.attachments.length === 0))
     return
   const payload = composeMessage(text)
+  const attachments = state.attachments
   state.input = ''
   try {
-    const pending = sigma().send(payload)
-    state.attachments = []
-    await pending
+    const result = await sigma().send(payload)
+    // 达到并发上限:引擎已发 notice,把输入与附件还给用户,避免内容丢失
+    if (!result.ok && result.limitReached) {
+      state.input = text
+      state.attachments = attachments
+    }
+    else {
+      state.attachments = []
+    }
   }
   catch (error) {
     pushError(error instanceof Error
@@ -757,6 +897,19 @@ export async function sendMessage(text: string): Promise<void> {
       : String(error))
   }
   void refreshSnapshot()
+}
+
+/** 中断指定会话的回合(默认当前显示会话);中断后台会话不影响其他会话 */
+export async function abortSession(sessionId?: string): Promise<void> {
+  const id = sessionId ?? currentSessionId()
+  try {
+    await sigma().abort(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
 }
 
 /** 执行斜杠命令;命令输出经引擎 notice 事件上屏,无需额外处理 */

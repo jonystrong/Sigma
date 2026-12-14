@@ -2,13 +2,14 @@
 import { contextBridge, ipcRenderer } from 'electron'
 
 const bridge = {
-  snapshot: (): Promise<unknown> => ipcRenderer.invoke('sigma:snapshot'),
+  snapshot: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:snapshot', sessionId),
   send: (text: string): Promise<unknown> => ipcRenderer.invoke('sigma:send', text),
-  abort: (): Promise<void> => ipcRenderer.invoke('sigma:abort'),
+  abort: (sessionId?: string): Promise<void> => ipcRenderer.invoke('sigma:abort', sessionId),
+  runningSessions: (): Promise<unknown> => ipcRenderer.invoke('sigma:running-sessions'),
   newSession: (cwd?: string): Promise<void> => ipcRenderer.invoke('sigma:new-session', cwd),
   listSessions: (): Promise<unknown> => ipcRenderer.invoke('sigma:list-sessions'),
-  history: (): Promise<unknown> => ipcRenderer.invoke('sigma:history'),
-  listTurns: (): Promise<unknown> => ipcRenderer.invoke('sigma:list-turns'),
+  history: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:history', sessionId),
+  listTurns: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:list-turns', sessionId),
   rewindToTurn: (index: number): Promise<void> => ipcRenderer.invoke('sigma:rewind-turn', index),
   forkFromTurn: (index: number): Promise<void> => ipcRenderer.invoke('sigma:fork-turn', index),
   searchSessions: (query: string): Promise<unknown> => ipcRenderer.invoke('sigma:search-sessions', query),

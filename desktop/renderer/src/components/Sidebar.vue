@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SessionGroup } from '../store'
 import { nextTick, onBeforeUnmount, onMounted, onUnmounted, ref, watch } from 'vue'
-import { armRemoveSession, disarmRemoveSession, isGroupCollapsed, newGroup, newSession, openGroupFolder, persistSidebarWidth, refreshSessions, removeGroup, removeSession, renameGroup, resumeSession, sessionGroups, setSidebarWidth, state, toggleGroupCollapsed, toggleGroupPinned } from '../store'
+import { abortSession, armRemoveSession, disarmRemoveSession, isGroupCollapsed, newGroup, newSession, openGroupFolder, persistSidebarWidth, refreshSessions, removeGroup, removeSession, renameGroup, resumeSession, sessionGroups, setSidebarWidth, state, toggleGroupCollapsed, toggleGroupPinned } from '../store'
 
 let timer: ReturnType<typeof setTimeout> | null = null
 
@@ -289,8 +289,17 @@ async function confirmRemoveGroup(): Promise<void> {
             @click="open(s.id)"
           >
             <div class="row1">
+              <span v-if="state.runningSessionIds.includes(s.id)" class="running-dot" title="正在回复中" />
               <span class="title" :title="s.title ? `会话 ${s.id}` : s.id">{{ s.title || (s.messageCount === 0 ? '新会话' : s.id.slice(0, 8)) }}</span>
-              <span v-if="state.armedRemoveSessionId !== s.id" class="count">{{ s.messageCount }} 条</span>
+              <button
+                v-if="state.runningSessionIds.includes(s.id)"
+                class="mini running-stop"
+                title="中断该会话的回复"
+                @click.stop="abortSession(s.id)"
+              >
+                中断
+              </button>
+              <span v-if="state.armedRemoveSessionId !== s.id && !state.runningSessionIds.includes(s.id)" class="count">{{ s.messageCount }} 条</span>
               <template v-if="state.armedRemoveSessionId === s.id">
                 <button class="mini danger" title="删除该会话" @click.stop="confirmRemove(s.id)">
                   确认删除
@@ -625,6 +634,28 @@ async function confirmRemoveGroup(): Promise<void> {
   font-size: 12px;
   flex-shrink: 0;
   text-align: right;
+}
+
+/* 正在回复中的会话:accent 脉冲圆点 + 中断按钮 */
+.running-dot {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 0 var(--accent-soft);
+  animation: running-pulse 1.4s ease-out infinite;
+}
+
+@keyframes running-pulse {
+  0% { box-shadow: 0 0 0 0 var(--accent-soft); }
+  70% { box-shadow: 0 0 0 5px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+.running-stop {
+  flex-shrink: 0;
+  color: var(--accent);
 }
 
 .del {

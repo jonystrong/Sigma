@@ -49,19 +49,30 @@ export interface EngineSnapshot {
   deferredCount: number
 }
 
+/**
+ * 引擎事件。会话级事件都带 sessionId,渲染层据此路由到对应会话的视图,
+ * 使多个会话可以并行流式输出而互不串台。notice 是全局通知,不带 sessionId。
+ */
 export type EngineEvent
-  = | { type: 'user-message', text: string }
-    | { type: 'agent-event', event: AgentEvent }
-    | { type: 'turn-end', summary: TurnSummary }
-    | { type: 'turn-error', message: string, auth?: boolean, aborted?: boolean }
-    | { type: 'busy', busy: boolean }
-    | { type: 'permission-request', requestId: string, request: PermissionRequest }
+  = | { type: 'user-message', sessionId: string, text: string }
+    | { type: 'agent-event', sessionId: string, event: AgentEvent }
+    | { type: 'turn-end', sessionId: string, summary: TurnSummary }
+    | { type: 'turn-error', sessionId: string, message: string, auth?: boolean, aborted?: boolean }
+    | { type: 'busy', sessionId: string, busy: boolean }
+    | { type: 'permission-request', sessionId: string, requestId: string, request: PermissionRequest }
     | { type: 'notice', text: string, level: 'info' | 'warn' | 'error' }
     | { type: 'session-changed', sessionId: string, title?: string, messageCount: number, contextTokens: number }
+    /** 当前查看的会话发生切换(渲染层据此切换显示视图,不影响后台会话运行) */
+    | { type: 'focus-changed', sessionId: string }
+    /** 并行会话的 busy 状态汇总发生变化(侧栏运行标记/并发上限提示用) */
+    | { type: 'running-sessions', sessionIds: string[] }
 
 export type SendMessageResult
   = | { ok: true, summary: TurnSummary }
-    | { ok: false, error: string, auth?: boolean, aborted?: boolean }
+    | { ok: false, error: string, auth?: boolean, aborted?: boolean, limitReached?: boolean }
+
+/** 最多同时进行的会话数(超出时拒绝新的发送并提示) */
+export const MAX_CONCURRENT_SESSIONS = 3
 
 export interface ModelListInfo {
   current: string
@@ -77,14 +88,16 @@ export interface ModelProfilesInfo {
 /** 引擎对外契约:宿主(UI/IPC/测试)只看这个接口 */
 export interface AgentEngine {
   readonly cwd: string
-  /** 当前状态快照(横幅/状态栏渲染用) */
-  snapshot: () => EngineSnapshot
+  /** 当前状态快照(横幅/状态栏渲染用);传 id 则取指定会话 */
+  snapshot: (sessionId?: string) => EngineSnapshot
   /** 订阅引擎事件(流式增量/工具状态/权限请求/错误);返回退订函数 */
   onEvent: (listener: (event: EngineEvent) => void) => () => void
-  /** 发送一条用户输入并跑完整回合(事件经 onEvent 流出) */
+  /** 发送一条用户输入并跑完整回合(事件经 onEvent 流出,带 sessionId) */
   sendMessage: (text: string) => Promise<SendMessageResult>
-  /** 中断当前回合(半截回复按契约丢弃) */
-  abort: () => void
+  /** 中断指定会话的回合(默认当前会话;半截回复按契约丢弃) */
+  abort: (sessionId?: string) => void
+  /** 当前正在运行的会话 id 列表(并发上限用) */
+  runningSessions: () => string[]
   /** 开新会话并立即落盘(旧会话文件保留);传 cwd 则先切到该工作目录 */
   newSession: (cwd?: string) => Promise<void>
   /** 恢复历史会话(消息与用量一并重建) */
@@ -92,10 +105,10 @@ export interface AgentEngine {
   /** 删除历史会话文件;删除当前会话会自动重置为新会话 */
   removeSession: (id: string) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>
-  /** 当前会话的完整消息(渲染层用于恢复聊天记录) */
-  history: () => AgentMessage[]
-  /** 当前会话的轮次列表(锚点大纲/撤回/分支的依据) */
-  listTurns: () => EngineTurn[]
+  /** 指定会话(默认当前)的完整消息(渲染层用于恢复聊天记录) */
+  history: (sessionId?: string) => AgentMessage[]
+  /** 指定会话(默认当前)的轮次列表(锚点大纲/撤回/分支的依据) */
+  listTurns: (sessionId?: string) => EngineTurn[]
   /** 会话回滚:删除第 index 轮及其后的全部消息,上下文同步回退 */
   rewindToTurn: (index: number) => Promise<void>
   /** 从第 index 轮分叉:新建会话保留到该轮为止的全部消息(记忆),并切换过去 */

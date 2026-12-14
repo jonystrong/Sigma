@@ -3,12 +3,13 @@
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
 import type { EngineEvent, EngineSnapshot, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
-import type { AgentMessage } from '../../../src/core/types'
+import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
 import type { EngineTurn } from '../../../src/session/turns'
 
 export type {
+  AgentEvent,
   AgentMessage,
   EngineEvent,
   EngineSnapshot,
@@ -43,13 +44,14 @@ export interface GroupMeta {
 export type GroupMetaMap = Record<string, GroupMeta>
 
 export interface SigmaBridge {
-  snapshot: () => Promise<EngineSnapshot>
+  snapshot: (sessionId?: string) => Promise<EngineSnapshot>
   send: (text: string) => Promise<SendMessageResult>
-  abort: () => Promise<void>
+  abort: (sessionId?: string) => Promise<void>
+  runningSessions: () => Promise<string[]>
   newSession: (cwd?: string) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>
-  history: () => Promise<AgentMessage[]>
-  listTurns: () => Promise<EngineTurn[]>
+  history: (sessionId?: string) => Promise<AgentMessage[]>
+  listTurns: (sessionId?: string) => Promise<EngineTurn[]>
   rewindToTurn: (index: number) => Promise<void>
   forkFromTurn: (index: number) => Promise<void>
   searchSessions: (query: string) => Promise<SessionSearchHit[]>

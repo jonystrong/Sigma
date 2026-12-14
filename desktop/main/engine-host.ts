@@ -23,13 +23,14 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
     sinks.add(sink)
   }
 
-  ipcMain.handle('sigma:snapshot', () => engine.snapshot())
+  ipcMain.handle('sigma:snapshot', (_event, sessionId?: string) => engine.snapshot(sessionId))
   ipcMain.handle('sigma:send', (_event, text: string) => engine.sendMessage(text))
-  ipcMain.handle('sigma:abort', () => engine.abort())
+  ipcMain.handle('sigma:abort', (_event, sessionId?: string) => engine.abort(sessionId))
+  ipcMain.handle('sigma:running-sessions', () => engine.runningSessions())
   ipcMain.handle('sigma:new-session', (_event, cwd?: string) => engine.newSession(cwd))
   ipcMain.handle('sigma:list-sessions', () => engine.listSessions())
-  ipcMain.handle('sigma:history', () => engine.history())
-  ipcMain.handle('sigma:list-turns', () => engine.listTurns())
+  ipcMain.handle('sigma:history', (_event, sessionId?: string) => engine.history(sessionId))
+  ipcMain.handle('sigma:list-turns', (_event, sessionId?: string) => engine.listTurns(sessionId))
   ipcMain.handle('sigma:rewind-turn', (_event, index: number) => engine.rewindToTurn(index))
   ipcMain.handle('sigma:fork-turn', (_event, index: number) => engine.forkFromTurn(index))
   ipcMain.handle('sigma:search-sessions', (_event, query: string) => engine.searchSessions(query))

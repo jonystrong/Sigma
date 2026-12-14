@@ -46,6 +46,7 @@ import { createToolSearchTool } from '../tools/tool-search'
 import { webFetchTool } from '../tools/web-fetch'
 import { webSearchTool } from '../tools/web-search'
 import { writeFileTool } from '../tools/write-file'
+import { MAX_CONCURRENT_SESSIONS } from './types'
 
 const CREDENTIALS_EXAMPLE_HINT = '{ "authToken": "<令牌>", "baseURL": "https://open.bigmodel.cn/api/anthropic" }'
 
@@ -75,12 +76,17 @@ const DEFERRED_TOOLS: ToolSpec[] = [
 class EnginePermissionPrompter {
   private pending = new Map<string, (allow: boolean) => void>()
 
-  constructor(private readonly emit: (event: EngineEvent) => void) {}
+  constructor(private readonly emit: (event: EngineEvent) => void, private readonly sessionId: string) {}
 
   confirm(requestId: string, request: PermissionRequest): Promise<boolean> {
     return new Promise((resolve) => {
       this.pending.set(requestId, resolve)
-      this.emit({ type: 'permission-request', requestId, request })
+      this.emit({
+        type: 'permission-request',
+        sessionId: this.sessionId,
+        requestId,
+        request,
+      })
     })
   }
 
@@ -98,6 +104,20 @@ class EnginePermissionPrompter {
       resolve(false)
     }
   }
+}
+
+/**
+ * 单个会话的运行时:独占 session/用量账本/工具上下文/中断信号/deps。
+ * 多个 runner 并行时各自 emit 带 sessionId 的事件,渲染层据此路由到对应视图。
+ */
+interface SessionRunner {
+  id: string
+  session: Session
+  tracker: UsageTracker
+  context: ToolContext
+  controller: AbortController | null
+  permissioner: EnginePermissionPrompter
+  deps: TurnDeps
 }
 
 /**
@@ -164,86 +184,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   let authConfigured = credentials !== null || !!getActiveProfile()
 
   const registry = new ToolRegistry()
-  const session: Session = createSession(currentCwd)
-  const tracker = new UsageTracker()
-  const permissioner = new EnginePermissionPrompter(emit)
-  const context: ToolContext = { cwd: currentCwd, env: {}, signal: undefined }
 
-  let controller: AbortController | null = null
-
-  /**
-   * 中断进行中的回合。切换/删除当前会话时调用,避免旧 turn 继续往
-   * 已被替换的 session 写消息、并继续 emit 流式 token 串进新会话视图。
-   */
-  const interruptTurn = (): void => {
-    if (controller) {
-      controller.abort()
-      permissioner.cancelAll()
-    }
-  }
-
-  const deps: TurnDeps = {
-    model: clientRef.current,
-    modelId: model,
-    system: '',
-    maxTokens: DEFAULT_MAX_TOKENS,
-    tools: registry,
-    permissions: {
-      mode,
-      requiredFor: name => registry.requiredFor(name),
-    },
-    usage: tracker,
-    context,
-    prompter: {
-      decide: async (request) => {
-        const requestId = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-        const allow = await permissioner.confirm(requestId, request)
-        return allow
-          ? { decision: 'allow' }
-          : { decision: 'deny', reason: '用户拒绝' }
-      },
-    },
-    onEvent: (event) => {
-      emit({ type: 'agent-event', event })
-    },
-    autoCompact: {
-      maxMessages: DEFAULT_MAX_MESSAGES,
-      maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
-      summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
-    },
-  }
-
-  /** 切换凭证文件位置:校验可读 → 立即生效 → 记进 config.json */
-  const applyCredentialsPath = async (path: string): Promise<void> => {
-    const resolved = resolve(path)
-    const info = await stat(resolved).catch(() => null)
-    if (!info?.isFile())
-      throw new Error(`找不到凭证文件: ${resolved}`)
-    const loaded = await loadCredentials(resolved)
-    if (!loaded.credentials)
-      throw new Error(loaded.warning ?? `凭证文件不可用: ${resolved}`)
-
-    credentialsPath = resolved
-    credentials = loaded.credentials
-    config.credentialsPath = resolved
-    await saveConfig({ ...config }, configPath)
-    authConfigured = credentials !== null || !!getActiveProfile()
-    // 启用了模型入口时客户端由入口驱动,这里只换 credentials.json 兼容路径
-    if (!getActiveProfile()) {
-      clientRef.current = new AnthropicClient({
-        ...(credentials.apiKey
-          ? { apiKey: credentials.apiKey }
-          : {}),
-        ...(credentials.authToken
-          ? { authToken: credentials.authToken }
-          : {}),
-        ...(credentials.baseURL
-          ? { baseURL: credentials.baseURL }
-          : {}),
-      })
-      deps.model = clientRef.current
-    }
-  }
+  // 各会话 runner:key 为 sessionId。activeId 指向当前查看的会话。
+  const runners = new Map<string, SessionRunner>()
+  let activeId = ''
 
   for (const tool of options.toolSpecs ?? CORE_TOOLS)
     registry.register(tool)
@@ -251,13 +195,13 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     registry.register(tool, { deferred: true })
   registry.register(createAgentTool({
     getClient: () => clientRef.current,
-    getModelId: () => deps.modelId,
+    getModelId: () => runners.get(activeId)?.deps.modelId ?? model,
     parentRegistry: registry,
     maxTokens: DEFAULT_MAX_TOKENS,
   }))
   registry.register(createToolSearchTool(registry))
 
-  deps.system = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
+  const systemPrompt = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
     cwd: currentCwd,
     toolNames: registry.names(),
   })}`
@@ -298,9 +242,81 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   if (credentialsWarning)
     emit({ type: 'notice', text: credentialsWarning, level: 'warn' })
 
-  const persistAsync = async (): Promise<void> => {
+  /** 构造一个会话 runner:独立的 session/tracker/context/deps,事件统一带 sessionId */
+  const makeRunner = (session: Session): SessionRunner => {
+    const tracker = new UsageTracker()
+    const context: ToolContext = { cwd: session.cwd ?? currentCwd, env: {}, signal: undefined }
+    const permissioner = new EnginePermissionPrompter(emit, session.id)
+    const deps: TurnDeps = {
+      model: clientRef.current,
+      modelId: model,
+      system: systemPrompt,
+      maxTokens: DEFAULT_MAX_TOKENS,
+      tools: registry,
+      permissions: {
+        mode,
+        requiredFor: name => registry.requiredFor(name),
+      },
+      usage: tracker,
+      context,
+      prompter: {
+        decide: async (request) => {
+          const requestId = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          const allow = await permissioner.confirm(requestId, request)
+          return allow
+            ? { decision: 'allow' }
+            : { decision: 'deny', reason: '用户拒绝' }
+        },
+      },
+      onEvent: (event) => {
+        emit({ type: 'agent-event', sessionId: session.id, event })
+      },
+      autoCompact: {
+        maxMessages: DEFAULT_MAX_MESSAGES,
+        maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
+        summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
+      },
+    }
+    return {
+      id: session.id,
+      session,
+      tracker,
+      context,
+      controller: null,
+      permissioner,
+      deps,
+    }
+  }
+
+  const depsOfActive = (): TurnDeps | undefined =>
+    activeId
+      ? runners.get(activeId)?.deps
+      : undefined
+
+  const runnerOf = (id?: string): SessionRunner => {
+    const target = id ?? activeId
+    const runner = runners.get(target)
+    if (!runner)
+      throw new Error(`找不到会话 ${target}`)
+    return runner
+  }
+
+  /** 当前正在运行的会话 id 列表(controller 非空即视为在跑) */
+  const runningIds = (): string[] =>
+    [
+      ...runners.values(),
+    ].filter(r => r.controller != null).map(r => r.id)
+
+  const emitRunningSessions = (): void => {
+    emit({
+      type: 'running-sessions',
+      sessionIds: runningIds(),
+    })
+  }
+
+  const persistRunner = async (runner: SessionRunner): Promise<void> => {
     try {
-      await saveSession(session, sessionsDir)
+      await saveSession(runner.session, sessionsDir)
     }
     catch (err) {
       emit({ type: 'notice', text: `[会话保存失败] ${err instanceof Error
@@ -310,34 +326,34 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   }
 
   /**
-   * 用新会话完整替换当前会话内容。
+   * 用新会话完整替换某个 runner 的会话内容。
    * 必须先删掉旧字段:createSession / 恢复的旧会话都可能不带 title,
-   * 直接 Object.assign 只覆盖已存在的 key,会让上一个会话的 title 残留,
-   * 表现为"新建会话后标题仍是上一个会话的"(且后续消息不再重新生成标题)。
+   * 直接 Object.assign 只覆盖已存在的 key,会让上一个会话的 title 残留。
    */
-  const replaceSession = (next: Session): void => {
-    for (const key of Object.keys(session))
-      Reflect.deleteProperty(session, key)
-    Object.assign(session, next)
+  const replaceSession = (runner: SessionRunner, next: Session): void => {
+    for (const key of Object.keys(runner.session))
+      Reflect.deleteProperty(runner.session, key)
+    Object.assign(runner.session, next)
+    runner.context.cwd = runner.session.cwd ?? currentCwd
   }
 
-  const resetSession = (): void => {
-    replaceSession(createSession(currentCwd))
-    tracker.reset()
+  const resetRunner = (runner: SessionRunner): void => {
+    replaceSession(runner, createSession(runner.context.cwd))
+    runner.tracker.reset()
   }
 
-  /** 结构性改动(撤回/分支)与流式写入互斥:回合进行中一律拒绝 */
-  const ensureIdle = (): void => {
-    if (controller)
+  /** 结构性改动(撤回/分支)与流式写入互斥:该会话回合进行中一律拒绝 */
+  const ensureIdle = (runner: SessionRunner): void => {
+    if (runner.controller)
       throw new Error('回合进行中,请等待完成或先中断再操作')
   }
 
   /** 撤回/分叉后按剩余消息重建用量账本(usage 内嵌在 assistant 消息上) */
-  const rebuildTracker = (): void => {
-    tracker.reset()
-    for (const message of session.messages) {
+  const rebuildTracker = (runner: SessionRunner): void => {
+    runner.tracker.reset()
+    for (const message of runner.session.messages) {
       if (message.role === 'assistant' && message.usage)
-        tracker.add(message.usage)
+        runner.tracker.add(message.usage)
     }
   }
 
@@ -349,41 +365,56 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       throw new Error(`不是有效目录: ${resolved}`)
 
     currentCwd = resolved
-    context.cwd = resolved
     branch = await gitBranch(resolved)
-    deps.system = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
-      cwd: resolved,
-      toolNames: registry.names(),
-    })}`
     config.cwd = resolved
     await saveConfig({ ...config }, configPath)
   }
 
-  const emitSessionChanged = (): void => {
+  const emitSessionChanged = (runner: SessionRunner): void => {
     emit({
       type: 'session-changed',
-      sessionId: session.id,
-      messageCount: session.messages.length,
-      contextTokens: estimateTokens(session.messages),
-      ...(session.title
-        ? { title: session.title }
+      sessionId: runner.session.id,
+      messageCount: runner.session.messages.length,
+      contextTokens: estimateTokens(runner.session.messages),
+      ...(runner.session.title
+        ? { title: runner.session.title }
         : {}),
     })
   }
 
+  const emitFocusChanged = (): void => {
+    emit({ type: 'focus-changed', sessionId: activeId })
+  }
+
+  /** 把会话文件恢复成一个 runner 并登记;已在运行中的会话直接复用其内存态 */
+  const openRunner = async (id: string): Promise<SessionRunner> => {
+    const existing = runners.get(id)
+    if (existing)
+      return existing
+    const sessions = await listSessions(sessionsDir)
+    const target = sessions.find(s => s.id === id)
+    if (!target)
+      throw new Error(`找不到会话 ${id}`)
+    const restored = await loadSessionFile(target.file)
+    const runner = makeRunner(restored)
+    runners.set(id, runner)
+    return runner
+  }
+
   const engine: AgentEngine = {
     cwd: currentCwd,
-    snapshot(): EngineSnapshot {
+    snapshot(sessionId?: string): EngineSnapshot {
+      const runner = runnerOf(sessionId)
       return {
         cwd: currentCwd,
-        sessionId: session.id,
-        ...(session.title
-          ? { title: session.title }
+        sessionId: runner.id,
+        ...(runner.session.title
+          ? { title: runner.session.title }
           : {}),
-        messageCount: session.messages.length,
-        contextTokens: estimateTokens(session.messages),
-        model: deps.modelId,
-        mode: deps.permissions.mode,
+        messageCount: runner.session.messages.length,
+        contextTokens: estimateTokens(runner.session.messages),
+        model: depsOfActive()?.modelId ?? model,
+        mode: runner.deps.permissions.mode,
         branch,
         credentialSource: authConfigured ? 'credentials.json' : '未配置',
         credentialsPath,
@@ -406,22 +437,34 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       return () => listeners.delete(listener)
     },
     async sendMessage(text) {
-      emit({ type: 'user-message', text })
+      const runner = runnerOf()
+      // 同一会话同时只允许一个回合;不同会话可并行
+      if (runner.controller)
+        return { ok: false, error: '当前会话正在回复中,请等待完成或先中断' }
+      // 全局并发上限:达到上限时拒绝新会话发起,但不影响已在运行的会话
+      if (runningIds().length >= MAX_CONCURRENT_SESSIONS) {
+        const message = `最多同时进行 ${MAX_CONCURRENT_SESSIONS} 个会话,请等待或中断一个后再发起`
+        emit({ type: 'notice', text: message, level: 'warn' })
+        return { ok: false, error: message, limitReached: true }
+      }
+
+      emit({ type: 'user-message', sessionId: runner.id, text })
       // 首条用户消息压缩生成默认会话标题
-      if (!session.title) {
-        session.title = compressTitle(text)
-        emitSessionChanged()
+      if (!runner.session.title) {
+        runner.session.title = compressTitle(text)
+        emitSessionChanged(runner)
       }
       const activeController = new AbortController()
-      controller = activeController
-      context.signal = activeController.signal
-      emit({ type: 'busy', busy: true })
-      const baseLength = session.messages.length
-      const originalModel = deps.modelId
+      runner.controller = activeController
+      runner.context.signal = activeController.signal
+      emit({ type: 'busy', sessionId: runner.id, busy: true })
+      emitRunningSessions()
+      const baseLength = runner.session.messages.length
+      const originalModel = runner.deps.modelId
 
       const runOnce = async (): Promise<TurnSummary> => {
-        const summary = await runTurn(session, text, deps)
-        emit({ type: 'turn-end', summary })
+        const summary = await runTurn(runner.session, text, runner.deps)
+        emit({ type: 'turn-end', sessionId: runner.id, summary })
         return summary
       }
 
@@ -443,20 +486,25 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
           // 默认兜底模型:非认证/非中断失败时,回滚本轮半截内容并自动重试一次
           const fallback = getActiveProfile()?.fallbackModel
-          if (!auth && fallback && fallback !== deps.modelId) {
+          if (!auth && fallback && fallback !== runner.deps.modelId) {
             emit({ type: 'notice', text: `主模型失败(${message.slice(0, 120)}),使用兜底模型 ${fallback} 重试`, level: 'warn' })
-            session.messages.splice(baseLength)
-            deps.modelId = fallback
+            runner.session.messages.splice(baseLength)
+            runner.deps.modelId = fallback
             try {
               summary = await runOnce()
               return { ok: true, summary }
             }
             finally {
-              deps.modelId = originalModel
+              runner.deps.modelId = originalModel
             }
           }
 
-          emit({ type: 'turn-error', message, auth })
+          emit({
+            type: 'turn-error',
+            sessionId: runner.id,
+            message,
+            auth,
+          })
           if (auth) {
             emit({ type: 'notice', text: `认证失败:请在 ~/.sigma/credentials.json 写入 ${CREDENTIALS_EXAMPLE_HINT}`, level: 'warn' })
           }
@@ -464,24 +512,35 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         }
       }
       finally {
-        controller = null
-        emit({ type: 'busy', busy: false })
-        await persistAsync()
+        runner.controller = null
+        runner.context.signal = undefined
+        emit({ type: 'busy', sessionId: runner.id, busy: false })
+        emitRunningSessions()
+        await persistRunner(runner)
       }
     },
-    abort: interruptTurn,
+    abort(sessionId?: string) {
+      const runner = runners.get(sessionId ?? activeId)
+      if (!runner?.controller)
+        return
+      runner.controller.abort()
+      runner.permissioner.cancelAll()
+    },
+    runningSessions: () => runningIds(),
     async newSession(cwd) {
-      // 切换会话前先中断旧回合,防止其流式输出串进新会话
-      interruptTurn()
-      // 新组:先切目录,新会话才归属该目录
+      // 新组:先切目录,新会话才归属该目录;不影响其他正在运行的会话
       if (cwd && resolve(cwd) !== currentCwd)
         await applyCwd(cwd)
-      resetSession()
-      emitSessionChanged()
+      const runner = makeRunner(createSession(currentCwd))
+      runners.set(runner.id, runner)
+      activeId = runner.id
+      emitSessionChanged(runner)
+      emitFocusChanged()
       // 立即落盘:侧栏按工作目录分组,没有文件就不会出现新组
-      await persistAsync()
+      await persistRunner(runner)
     },
     async runCommand(raw) {
+      const runner = runnerOf()
       const parsed = parseCommand(raw)
       if (!parsed)
         return { handled: false }
@@ -491,9 +550,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         return { handled: true }
       }
       const commandContext: CommandContext = {
-        session,
-        tracker,
-        deps,
+        session: runner.session,
+        tracker: runner.tracker,
+        deps: runner.deps,
         print: (t) => {
           emit({ type: 'notice', text: t, level: 'info' })
         },
@@ -501,7 +560,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
           emit({ type: 'notice', text: '桌面端请直接关闭窗口退出', level: 'info' })
         },
         clear: () => {
-          resetSession()
+          resetRunner(runner)
         },
         resume: async () => {
           emit({ type: 'notice', text: '请在左侧会话列表选择要恢复的会话', level: 'info' })
@@ -520,46 +579,40 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         ],
       }
       await command.run(commandContext, parsed.args)
-      emitSessionChanged()
+      emitSessionChanged(runner)
       return { handled: true }
     },
-    getPermissionMode: () => deps.permissions.mode,
+    getPermissionMode: () => depsOfActive()?.permissions.mode ?? mode,
     setPermissionMode(next) {
-      deps.permissions.mode = next
+      for (const runner of runners.values())
+        runner.deps.permissions.mode = next
       emit({ type: 'notice', text: `权限模式已切换:${next}(下一回合生效)`, level: 'info' })
     },
     async setWorkingDirectory(dir) {
       await applyCwd(dir)
+      const runner = runnerOf()
       // 工作目录即会话分组:当前会话跟随切到新组
-      session.cwd = currentCwd
-      emitSessionChanged()
+      runner.session.cwd = currentCwd
+      runner.context.cwd = currentCwd
+      emitSessionChanged(runner)
       emit({ type: 'notice', text: `工作目录已切换:${currentCwd}`, level: 'info' })
     },
     async resumeSession(id) {
-      // 切换会话前先中断旧回合,防止其流式输出串进目标会话
-      interruptTurn()
-      const sessions = await listSessions(sessionsDir)
-      const target = sessions.find(s => s.id === id)
-      if (!target)
-        throw new Error(`找不到会话 ${id}`)
-      const restored = await loadSessionFile(target.file)
+      // 切会话不中断原会话;已在运行中的直接保留内存态,切回即见原输出
+      const runner = await openRunner(id)
       // 会话归属目录与会话绑定:分组即工作目录,恢复时切回去继续
-      if (restored.cwd && resolve(restored.cwd) !== currentCwd) {
+      if (runner.session.cwd && resolve(runner.session.cwd) !== currentCwd) {
         try {
-          await applyCwd(restored.cwd)
+          await applyCwd(runner.session.cwd)
           emit({ type: 'notice', text: `已切回会话目录:${currentCwd}`, level: 'info' })
         }
         catch {
-          emit({ type: 'notice', text: `会话目录不可用:${restored.cwd},仍按当前目录继续`, level: 'warn' })
+          emit({ type: 'notice', text: `会话目录不可用:${runner.session.cwd},仍按当前目录继续`, level: 'warn' })
         }
       }
-      replaceSession(restored)
-      tracker.reset()
-      for (const message of restored.messages) {
-        if (message.role === 'assistant' && message.usage)
-          tracker.add(message.usage)
-      }
-      emitSessionChanged()
+      activeId = id
+      emitSessionChanged(runner)
+      emitFocusChanged()
     },
     async removeSession(id) {
       const removed = await removeSessionById(id, sessionsDir)
@@ -567,35 +620,49 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         emit({ type: 'notice', text: `会话 ${id.slice(0, 8)} 不存在或已删除`, level: 'warn' })
         return
       }
-      if (id === session.id) {
-        replaceSession(createSession(currentCwd))
-        tracker.reset()
+      // 删除正在运行的会话:先中断并回收其 runner
+      const victim = runners.get(id)
+      if (victim?.controller) {
+        victim.controller.abort()
+        victim.permissioner.cancelAll()
       }
-      emitSessionChanged()
-      emit({ type: 'notice', text: `会话 ${id.slice(0, 8)} 已删除${id === session.id
+      runners.delete(id)
+      const wasActive = id === activeId
+      if (wasActive) {
+        const runner = makeRunner(createSession(currentCwd))
+        runners.set(runner.id, runner)
+        activeId = runner.id
+        await persistRunner(runner)
+        emitSessionChanged(runner)
+        emitFocusChanged()
+      }
+      emitRunningSessions()
+      emit({ type: 'notice', text: `会话 ${id.slice(0, 8)} 已删除${wasActive
         ? '(当前会话已重置)'
         : ''}`, level: 'info' })
     },
     listSessions: () => listSessions(sessionsDir),
-    history: () => session.messages,
-    listTurns: () => computeTurns(session.messages),
+    history: (sessionId?: string) => runnerOf(sessionId).session.messages,
+    listTurns: (sessionId?: string) => computeTurns(runnerOf(sessionId).session.messages),
     async rewindToTurn(index) {
-      ensureIdle()
-      const turn = findTurn(computeTurns(session.messages), index)
-      session.messages.splice(turn.startIndex)
+      const runner = runnerOf()
+      ensureIdle(runner)
+      const turn = findTurn(computeTurns(runner.session.messages), index)
+      runner.session.messages.splice(turn.startIndex)
       // 回滚到开头等同清空:标题一并作废,下一条消息重新生成
       if (turn.startIndex === 0)
-        delete session.title
-      rebuildTracker()
-      await persistAsync()
-      emitSessionChanged()
+        delete runner.session.title
+      rebuildTracker(runner)
+      await persistRunner(runner)
+      emitSessionChanged(runner)
       emit({ type: 'notice', text: `已撤回第 ${index} 轮及之后的对话(文件改动不回滚)`, level: 'info' })
     },
     async forkFromTurn(index) {
-      ensureIdle()
-      const turn = findTurn(computeTurns(session.messages), index)
+      const runner = runnerOf()
+      ensureIdle(runner)
+      const turn = findTurn(computeTurns(runner.session.messages), index)
       const fork = createSession(currentCwd)
-      fork.messages = structuredClone(session.messages.slice(0, turn.endIndex + 1))
+      fork.messages = structuredClone(runner.session.messages.slice(0, turn.endIndex + 1))
       // 中断留下的无回复用户消息不算完整轮次,分叉前裁掉,避免下回合出现连续 user 消息
       while (fork.messages.length > 0) {
         const last = fork.messages.at(-1)!
@@ -605,15 +672,18 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       }
       fork.title = compressTitle(turn.userText)
       await saveSession(fork, sessionsDir)
-      replaceSession(fork)
-      rebuildTracker()
-      emitSessionChanged()
+      const forkRunner = makeRunner(fork)
+      runners.set(fork.id, forkRunner)
+      activeId = fork.id
+      rebuildTracker(forkRunner)
+      emitSessionChanged(forkRunner)
+      emitFocusChanged()
       emit({ type: 'notice', text: `已从第 ${index} 轮创建分支会话 ${fork.id.slice(0, 8)}(对话内容与上下文记忆已保留)`, level: 'info' })
     },
     searchSessions: query => searchSessions(query, sessionsDir),
     getModels(): ModelListInfo {
       return {
-        current: deps.modelId,
+        current: depsOfActive()?.modelId ?? model,
         models: [
           ...(config.models ?? DEFAULT_MODEL_CANDIDATES),
         ],
@@ -631,13 +701,14 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       const models = (config.models ?? [...DEFAULT_MODEL_CANDIDATES]).filter(m => m !== id)
       config.models = models
       await saveConfig({ ...config, models }, configPath)
-      emit({ type: 'notice', text: `模型 ${id} 已移除${deps.modelId === id
+      emit({ type: 'notice', text: `模型 ${id} 已移除${depsOfActive()?.modelId === id
         ? '(当前模型不受影响)'
         : ''}`, level: 'info' })
     },
     async switchModel(id) {
-      deps.modelId = id
-      const models = config.models ?? [...DEFAULT_MODEL_CANDIDATES]
+      for (const runner of runners.values())
+        runner.deps.modelId = id
+      const models = config.models ?? DEFAULT_MODEL_CANDIDATES
       if (!models.includes(id)) {
         models.push(id)
         config.models = models
@@ -651,7 +722,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
           ...(config.providers ?? []),
         ],
         activeProviderId: config.activeProviderId,
-        activeModel: deps.modelId,
+        activeModel: depsOfActive()?.modelId ?? model,
       }
     },
     async saveModelProfile(profile) {
@@ -665,10 +736,11 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         providers.push(profile)
       }
       config.providers = providers
-      // 更新的是当前启用入口:重建客户端立即生效
+      // 更新的是当前启用入口:重建客户端立即生效(对所有会话 runner)
       if (profile.id === config.activeProviderId) {
         clientRef.current = new AnthropicClient({ authToken: profile.apiKey, baseURL: profile.baseURL })
-        deps.model = clientRef.current
+        for (const runner of runners.values())
+          runner.deps.model = clientRef.current
       }
       await saveConfig({ ...config, providers }, configPath)
       emit({ type: 'notice', text: `模型入口「${profile.name}」已保存`, level: 'info' })
@@ -690,7 +762,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
             ? { baseURL: credentials.baseURL }
             : {}),
         })
-        deps.model = clientRef.current
+        for (const runner of runners.values())
+          runner.deps.model = clientRef.current
         authConfigured = credentials !== null
       }
       await saveConfig({ ...config, providers }, configPath)
@@ -702,13 +775,16 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         throw new Error(`找不到模型入口 ${id}`)
       config.activeProviderId = id
       clientRef.current = new AnthropicClient({ authToken: profile.apiKey, baseURL: profile.baseURL })
-      deps.model = clientRef.current
+      for (const runner of runners.values())
+        runner.deps.model = clientRef.current
       authConfigured = true
-      deps.modelId = modelId ?? profile.fallbackModel ?? profile.models[0] ?? deps.modelId
+      const activeModel = modelId ?? profile.fallbackModel ?? profile.models[0] ?? (depsOfActive()?.modelId ?? model)
+      for (const runner of runners.values())
+        runner.deps.modelId = activeModel
       // 同步写回 config.model,保证重启后仍以该入口的模型启动,与界面显示一致
-      config.model = deps.modelId
+      config.model = activeModel
       await saveConfig({ ...config }, configPath)
-      emit({ type: 'notice', text: `已启用模型入口「${profile.name}」:${deps.modelId}`, level: 'info' })
+      emit({ type: 'notice', text: `已启用模型入口「${profile.name}」:${activeModel}`, level: 'info' })
     },
     async fetchProviderModels(input) {
       const url = `${input.baseURL.replace(/\/+$/, '')}/v1/models`
@@ -755,15 +831,46 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
           ? { baseURL: credentials.baseURL }
           : {}),
       })
-      deps.model = clientRef.current
+      for (const runner of runners.values())
+        runner.deps.model = clientRef.current
       emit({ type: 'notice', text: '凭证已保存并生效(credentials.json)', level: 'info' })
     },
     resolvePermission(requestId, allow) {
-      permissioner.resolve(requestId, allow)
+      // 权限请求广播给所有 runner,只有发起者持有该 requestId
+      for (const runner of runners.values())
+        runner.permissioner.resolve(requestId, allow)
     },
     getCredentialsPath: () => credentialsPath,
     async setCredentialsPath(path) {
-      await applyCredentialsPath(path)
+      const resolved = resolve(path)
+      const info = await stat(resolved).catch(() => null)
+      if (!info?.isFile())
+        throw new Error(`找不到凭证文件: ${resolved}`)
+      const loaded = await loadCredentials(resolved)
+      if (!loaded.credentials)
+        throw new Error(loaded.warning ?? `凭证文件不可用: ${resolved}`)
+
+      credentialsPath = resolved
+      credentials = loaded.credentials
+      config.credentialsPath = resolved
+      await saveConfig({ ...config }, configPath)
+      authConfigured = credentials !== null || !!getActiveProfile()
+      // 启用了模型入口时客户端由入口驱动,这里只换 credentials.json 兼容路径
+      if (!getActiveProfile()) {
+        clientRef.current = new AnthropicClient({
+          ...(credentials.apiKey
+            ? { apiKey: credentials.apiKey }
+            : {}),
+          ...(credentials.authToken
+            ? { authToken: credentials.authToken }
+            : {}),
+          ...(credentials.baseURL
+            ? { baseURL: credentials.baseURL }
+            : {}),
+        })
+        for (const runner of runners.values())
+          runner.deps.model = clientRef.current
+      }
       emit({ type: 'notice', text: `凭证文件已切换:${credentialsPath}`, level: 'info' })
     },
     getGroupMeta: () => ({ ...config.groups }),
@@ -789,9 +896,16 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       return { ...groups }
     },
     persist: () => {
-      void persistAsync()
+      void Promise.all([
+        ...runners.values(),
+      ].map(persistRunner))
     },
   }
+
+  // 工厂启动即创建首个 runner,保证 onEvent 前的所有接口都有当前会话可用
+  const initialRunner = makeRunner(createSession(currentCwd))
+  runners.set(initialRunner.id, initialRunner)
+  activeId = initialRunner.id
 
   return engine
 }
