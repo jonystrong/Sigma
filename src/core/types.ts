@@ -14,7 +14,7 @@ export type AgentEvent
     | { type: 'thinking_delta', text: string }
     | { type: 'signature_delta', signature: string }
     | { type: 'tool_use', id: string, name: string, input: unknown }
-    | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number }
+    | { type: 'tool_result', toolUseId: string, name: string, isError: boolean, durationMs: number, preview?: string }
     | { type: 'usage', usage: TokenUsage }
     | { type: 'message_stop' }
 

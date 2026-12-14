@@ -1,0 +1,137 @@
+import type { GroupMeta, ModelProfile } from '../config/store'
+import type { AgentEvent, AgentMessage, TurnSummary } from '../core/types'
+import type { PermissionMode, PermissionRequest } from '../permissions/types'
+import type { SessionSearchHit, SessionSummary } from '../session/store'
+
+export type { GroupMeta, ModelProfile } from '../config/store'
+
+export type { SessionSearchHit } from '../session/store'
+
+/**
+ * Agent 能力的框架无关接口层:
+ * CLI(Ink)、桌面端(Electron+Vue)或任何宿主只依赖这一层,
+ * 不感知 fs / 子进程 / SDK 等实现细节。
+ */
+
+export interface AgentEngineOptions {
+  /** 工作目录(默认 process.cwd()) */
+  cwd?: string
+  /** 测试/宿主注入模型客户端(默认 AnthropicClient + credentials.json) */
+  modelClient?: import('../model/types').ModelClient
+  /** 测试/宿主注入常驻工具面(替换默认) */
+  toolSpecs?: import('../tools/types').ToolSpec[]
+  /** 测试/宿主注入延迟工具面 */
+  deferredToolSpecs?: import('../tools/types').ToolSpec[]
+  sessionsDir?: string
+  configPath?: string
+  credentialsPath?: string
+}
+
+export interface EngineSnapshot {
+  cwd: string
+  sessionId: string
+  /** 会话标题(首条用户消息压缩生成;可能未生成) */
+  title?: string
+  messageCount: number
+  contextTokens: number
+  model: string
+  mode: PermissionMode
+  branch: string
+  credentialSource: string
+  /** 当前凭证文件绝对路径(可被用户改到别处) */
+  credentialsPath: string
+  authConfigured: boolean
+  models: string[]
+  toolCount: number
+  deferredCount: number
+}
+
+export type EngineEvent
+  = | { type: 'user-message', text: string }
+    | { type: 'agent-event', event: AgentEvent }
+    | { type: 'turn-end', summary: TurnSummary }
+    | { type: 'turn-error', message: string, auth?: boolean, aborted?: boolean }
+    | { type: 'busy', busy: boolean }
+    | { type: 'permission-request', requestId: string, request: PermissionRequest }
+    | { type: 'notice', text: string, level: 'info' | 'warn' | 'error' }
+    | { type: 'session-changed', sessionId: string, title?: string, messageCount: number, contextTokens: number }
+
+export type SendMessageResult
+  = | { ok: true, summary: TurnSummary }
+    | { ok: false, error: string, auth?: boolean, aborted?: boolean }
+
+export interface ModelListInfo {
+  current: string
+  models: string[]
+}
+
+export interface ModelProfilesInfo {
+  profiles: ModelProfile[]
+  activeProfileId?: string
+  activeModel?: string
+}
+
+/** 引擎对外契约:宿主(UI/IPC/测试)只看这个接口 */
+export interface AgentEngine {
+  readonly cwd: string
+  /** 当前状态快照(横幅/状态栏渲染用) */
+  snapshot: () => EngineSnapshot
+  /** 订阅引擎事件(流式增量/工具状态/权限请求/错误);返回退订函数 */
+  onEvent: (listener: (event: EngineEvent) => void) => () => void
+  /** 发送一条用户输入并跑完整回合(事件经 onEvent 流出) */
+  sendMessage: (text: string) => Promise<SendMessageResult>
+  /** 中断当前回合(半截回复按契约丢弃) */
+  abort: () => void
+  /** 开新会话并立即落盘(旧会话文件保留);传 cwd 则先切到该工作目录 */
+  newSession: (cwd?: string) => Promise<void>
+  /** 恢复历史会话(消息与用量一并重建) */
+  resumeSession: (id: string) => Promise<void>
+  /** 删除历史会话文件;删除当前会话会自动重置为新会话 */
+  removeSession: (id: string) => Promise<void>
+  listSessions: () => Promise<SessionSummary[]>
+  /** 当前会话的完整消息(渲染层用于恢复聊天记录) */
+  history: () => AgentMessage[]
+  /** 跨会话全文检索(不区分大小写) */
+  searchSessions: (query: string) => Promise<SessionSearchHit[]>
+  /** 模型管理 */
+  getModels: () => ModelListInfo
+  addModel: (id: string) => Promise<void>
+  removeModel: (id: string) => Promise<void>
+  switchModel: (id: string) => Promise<void>
+  /** 模型入口档案管理 */
+  listModelProfiles: () => ModelProfilesInfo
+  saveModelProfile: (profile: ModelProfile) => Promise<void>
+  removeModelProfile: (id: string) => Promise<void>
+  activateModelProfile: (id: string, modelId?: string) => Promise<void>
+  /** 一键获取网关模型列表(GET /v1/models);网关不支持时抛错 */
+  fetchProviderModels: (input: { baseURL: string, apiKey: string }) => Promise<string[]>
+  /** 设置当前入口的默认兜底模型(回合失败时自动重试一次) */
+  setFallbackModel: (id: string) => Promise<void>
+  /** 凭证:写入 credentials.json 并重建客户端,立即生效 */
+  saveCredentials: (input: { authToken?: string, apiKey?: string, baseURL?: string }) => Promise<void>
+  /** 当前凭证文件路径 */
+  getCredentialsPath: () => string
+  /** 改凭证文件位置:校验可读后立即生效并写回 config.json */
+  setCredentialsPath: (path: string) => Promise<void>
+  /** 会话组的展示信息(自定义名 / 置顶),键是工作目录 */
+  getGroupMeta: () => Record<string, GroupMeta>
+  /** 更新某个组的展示信息;传 null 清除,cwd 为空串表示"未记录目录"组 */
+  setGroupMeta: (cwd: string, meta: GroupMeta | null) => Promise<Record<string, GroupMeta>>
+  /** 解决权限询问(对应 onEvent 里的 permission-request) */
+  resolvePermission: (requestId: string, allow: boolean) => void
+  /** 立即持久化当前会话 */
+  persist: () => void
+  /** 执行斜杠命令(/cost /clear /help 等);非命令输入返回 handled:false */
+  runCommand: (raw: string) => Promise<{ handled: boolean }>
+  /** 当前权限模式 */
+  getPermissionMode: () => PermissionMode
+  /** 切换权限模式(立即生效) */
+  setPermissionMode: (mode: PermissionMode) => void
+  /** 切换工作目录(工具相对路径/写限制/git 快照全部跟随;持久化) */
+  setWorkingDirectory: (dir: string) => Promise<void>
+}
+
+/** 异步工厂:内部完成提示词组装/凭证加载等一次性 IO */
+export interface AgentEngineFactory {
+  createAgentEngine: (options?: AgentEngineOptions) => Promise<AgentEngine>
+}

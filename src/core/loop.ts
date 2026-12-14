@@ -77,6 +77,7 @@ export async function runTurn(session: Session, userInput: string, deps: TurnDep
         name: use.name,
         isError: result.isError,
         durationMs: Date.now() - startedAt,
+        preview: result.output.slice(0, 120),
       })
       session.messages.push({
         role: 'user',

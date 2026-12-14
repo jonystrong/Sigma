@@ -1,0 +1,1061 @@
+import type { AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, FileContent, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import { computed, reactive } from 'vue'
+import { sigma } from './sigma'
+
+interface Notice {
+  level: 'info' | 'warn' | 'error'
+  text: string
+}
+
+export type ThemeMode = 'light' | 'dark'
+
+/** 模型下拉项:value 是实际模型 id,label 优先用别名显示名 */
+export interface ModelOption {
+  id: string
+  label: string
+}
+
+/** 权限模式的中文显示名 */
+export const PERMISSION_MODE_LABELS: Record<PermissionMode, string> = {
+  readonly: '只读',
+  workspaceWrite: '工作区写入',
+  dangerFullAccess: '完全访问',
+  prompt: '每次询问',
+  allow: '全部放行',
+}
+
+/** 权限模式下拉项:与 PERMISSION_ORDER 键序一致 */
+export const permissionModeOptions = (Object.keys(PERMISSION_MODE_LABELS) as PermissionMode[])
+  .map(value => ({ value, label: PERMISSION_MODE_LABELS[value] }))
+
+/** 渲染层全局状态:引擎事件流的唯一消费方 */
+export interface SigmaState {
+  snapshot: EngineSnapshot | null
+  entries: ChatEntry[]
+  streaming: { thinking: string, text: string }
+  busy: boolean
+  /** 当前正在执行的工具(spinner 文案用) */
+  activeTool: string | null
+  permission: { requestId: string, request: PermissionRequest } | null
+  notices: Notice[]
+  setupNeeded: boolean
+  sidebarVisible: boolean
+  /** 侧边栏宽度(px),拖拽右边缘调整,localStorage 持久化 */
+  sidebarWidth: number
+  modelPanelVisible: boolean
+  credentialsDialogVisible: boolean
+  /** 聊天记录搜索关键词;空串表示未过滤 */
+  searchQuery: string
+  /** 跨会话检索结果(搜索框下拉里展示) */
+  searchResults: SessionSearchHit[]
+  input: string
+  /** 待发送附件,随消息一起组装为文本块,发送开始后清空 */
+  attachments: FileContent[]
+  /** 当前权限模式,bootstrap 时从引擎读取 */
+  permissionMode: PermissionMode
+  sessions: SessionSummary[]
+  models: ModelListInfo | null
+  /** 模型入口档案列表 + 当前启用项 */
+  profiles: ModelProfilesInfo | null
+  /** 处于二次确认待删除状态的会话 id */
+  armedRemoveSessionId: string | null
+  /** 明暗主题;localStorage('sigma-theme') 持久化,默认暗色 */
+  theme: ThemeMode
+  /** 会话累计用量(EngineSnapshot 不含,由 usage 事件累加,session-changed 时清零) */
+  totals: { inputTokens: number, outputTokens: number }
+  /** 会话组展示信息:自定义名 / 置顶,键是工作目录(空串=未记录目录) */
+  groupMeta: GroupMetaMap
+  /** 收起状态的组(按工作目录记),localStorage 持久化 */
+  collapsedGroups: string[]
+}
+
+export const state = reactive<SigmaState>({
+  snapshot: null,
+  entries: [],
+  streaming: { thinking: '', text: '' },
+  busy: false,
+  activeTool: null,
+  permission: null,
+  notices: [],
+  setupNeeded: false,
+  sidebarVisible: true,
+  sidebarWidth: 240,
+  modelPanelVisible: false,
+  credentialsDialogVisible: false,
+  searchQuery: '',
+  searchResults: [],
+  input: '',
+  attachments: [],
+  permissionMode: 'workspaceWrite',
+  sessions: [],
+  models: null,
+  profiles: null,
+  armedRemoveSessionId: null,
+  theme: 'dark',
+  totals: { inputTokens: 0, outputTokens: 0 },
+  groupMeta: {},
+  collapsedGroups: [],
+})
+
+/** composer 双向绑定助手 */
+export const composerInput = computed<string>({
+  get: () => state.input,
+  set: (value) => {
+    state.input = value
+  },
+})
+
+/** 会话标题:首条用户消息压缩生成;未生成为“新会话” */
+export const sessionTitle = computed(() => state.snapshot?.title || '新会话')
+
+export interface SessionGroup {
+  /** 分组键:工作目录绝对路径;没有记录目录的旧会话为空串 */
+  cwd: string
+  label: string
+  sessions: SessionSummary[]
+  /** 是否置顶 */
+  pinned: boolean
+}
+
+/** 取路径最后一段做显示名(渲染层不引 node:path,手动切分) */
+function folderLabel(cwd: string): string {
+  if (!cwd)
+    return '未记录目录'
+  const parts = cwd.split(/[\\/]+/).filter(Boolean)
+  return parts.at(-1) ?? cwd
+}
+
+/** 会话按工作目录分组:组序取最近活动先后(置顶组排最前),组内保持最近活动排序 */
+export const sessionGroups = computed<SessionGroup[]>(() => {
+  const groups = new Map<string, SessionGroup>()
+  for (const session of state.sessions) {
+    const key = session.cwd ?? ''
+    const group = groups.get(key) ?? {
+      cwd: key,
+      label: state.groupMeta[key]?.name?.trim() || folderLabel(key),
+      sessions: [],
+      pinned: state.groupMeta[key]?.pinnedAt != null,
+    }
+    group.sessions.push(session)
+    groups.set(key, group)
+  }
+  const list = [
+    ...groups.values(),
+  ]
+  // 置顶组在前(后置顶的更靠上),其余保持最近活动顺序
+  return list.sort((a, b) => {
+    const pa = state.groupMeta[a.cwd]?.pinnedAt
+    const pb = state.groupMeta[b.cwd]?.pinnedAt
+    if (pa != null && pb != null)
+      return pb - pa
+    if (pa != null)
+      return -1
+    if (pb != null)
+      return 1
+    return 0
+  })
+})
+
+/** composer 上方状态行 */
+export const statusLine = computed(() => {
+  const snap = state.snapshot
+  if (!snap)
+    return ''
+  const branchPart = snap.branch !== '-'
+    ? ` · ${snap.branch}`
+    : ''
+  return `会话 ${snap.sessionId.slice(0, 8)} · ${snap.messageCount} 条消息 · 上下文 ~${snap.contextTokens} tok${branchPart}`
+})
+
+/** 凭证未配置时的红色横幅(设置入口提示) */
+export const credBanner = computed(() => {
+  if (state.snapshot?.authConfigured)
+    return ''
+  return '凭证未配置:点标题栏 ⚙ 打开模型面板,在其中点凭证配置;或在 ~/.sigma/credentials.json 写入 {"authToken": "...", "baseURL": "..."}'
+})
+
+/** 当前启用的模型入口档案;未启用或已失效时为 null */
+export const activeProfile = computed<ModelProfile | null>(() => {
+  const info = state.profiles
+  if (!info?.activeProfileId)
+    return null
+  return info.profiles.find(p => p.id === info.activeProfileId) ?? null
+})
+
+/** 模型下拉项:启用入口的 models(别名做显示名)优先,否则退回快照列表 */
+export const modelOptions = computed<ModelOption[]>(() => {
+  const current = state.models?.current ?? state.snapshot?.model ?? ''
+  const profile = activeProfile.value
+  const ids = profile && profile.models.length > 0
+    ? profile.models
+    : (state.models?.models ?? state.snapshot?.models ?? [])
+  const options = ids.map(id => ({ id, label: profile?.aliases[id] ?? id }))
+  if (current && !ids.includes(current))
+    options.unshift({ id: current, label: current })
+  return options
+})
+
+/** 条目参与搜索匹配的文本:普通条目取正文,工具条目取名称加参数/结果预览 */
+function entrySearchText(e: ChatEntry): string {
+  switch (e.kind) {
+    case 'tool':
+      return `${e.name} ${e.inputPreview}`
+    case 'toolResult':
+      return `${e.name} ${e.preview}`
+    default:
+      return e.text
+  }
+}
+
+/** 按关键词(不区分大小写)过滤后的条目;关键词为空时返回 null 表示渲染全量 */
+export const searchMatches = computed<ChatEntry[] | null>(() => {
+  const q = state.searchQuery.trim().toLowerCase()
+  if (!q)
+    return null
+  return state.entries.filter(e => entrySearchText(e).toLowerCase().includes(q))
+})
+
+const THEME_KEY = 'sigma-theme'
+
+function applyTheme(theme: ThemeMode): void {
+  document.documentElement.classList.toggle('light', theme === 'light')
+}
+
+/** 启动时读取持久化主题(默认暗色);应在挂载前调用避免闪色 */
+export function initTheme(): void {
+  const saved = localStorage.getItem(THEME_KEY)
+  state.theme = saved === 'light'
+    ? 'light'
+    : 'dark'
+  applyTheme(state.theme)
+}
+
+export function toggleTheme(): void {
+  state.theme = state.theme === 'light'
+    ? 'dark'
+    : 'light'
+  localStorage.setItem(THEME_KEY, state.theme)
+  applyTheme(state.theme)
+}
+
+/** 切换侧边栏显隐(收起后聊天区占满整行) */
+export function toggleSidebar(): void {
+  state.sidebarVisible = !state.sidebarVisible
+}
+
+const SIDEBAR_WIDTH_KEY = 'sigma-sidebar-width'
+const SIDEBAR_MIN_WIDTH = 180
+const SIDEBAR_MAX_WIDTH = 460
+
+function clampSidebarWidth(width: number): number {
+  return Math.min(SIDEBAR_MAX_WIDTH, Math.max(SIDEBAR_MIN_WIDTH, Math.round(width)))
+}
+
+/** 启动时恢复侧边栏宽度(默认 240),越界值夹回区间 */
+export function initSidebarWidth(): void {
+  const saved = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY))
+  if (Number.isFinite(saved) && saved > 0)
+    state.sidebarWidth = clampSidebarWidth(saved)
+}
+
+/** 拖拽过程中实时改宽度;不动 localStorage,避免每帧写盘 */
+export function setSidebarWidth(width: number): void {
+  state.sidebarWidth = clampSidebarWidth(width)
+}
+
+export function persistSidebarWidth(): void {
+  localStorage.setItem(SIDEBAR_WIDTH_KEY, String(state.sidebarWidth))
+}
+
+function pushEntry(entry: ChatEntry): void {
+  state.entries.push(entry)
+}
+
+function pushError(text: string): void {
+  pushEntry({ kind: 'error', text })
+}
+
+/** 引擎通知/UI 主动通知共用入口:进 notices 队列,同时作为 info/error 条目上屏 */
+function pushNotice(level: Notice['level'], text: string): void {
+  state.notices.push({ level, text })
+  pushEntry({
+    kind: level === 'error'
+      ? 'error'
+      : 'info',
+    text,
+  })
+}
+
+/** 折叠空白并截断到 max 字符 */
+function preview(text: string, max = 80): string {
+  const s = text.replace(/\s+/g, ' ').trim()
+  return s.length > max
+    ? `${s.slice(0, max)}…`
+    : s
+}
+
+function formatDuration(ms: number): string {
+  return ms < 1000
+    ? `${ms}ms`
+    : `${(ms / 1000).toFixed(1)}s`
+}
+
+/** 把流式片段落盘为条目:thinking 在前,assistant 在后,顺序不可换 */
+function flushStreaming(): void {
+  const { thinking, text } = state.streaming
+  if (thinking)
+    pushEntry({ kind: 'thinking', text: thinking })
+  if (text)
+    pushEntry({ kind: 'assistant', text })
+  state.streaming.thinking = ''
+  state.streaming.text = ''
+}
+
+/** 丢弃半截流式片段(中断/错误按契约不保留) */
+function discardStreaming(): void {
+  state.streaming.thinking = ''
+  state.streaming.text = ''
+  state.activeTool = null
+}
+
+/** 把会话消息还原成日志条目:切换/恢复会话后日志区不再是空白 */
+function historyToEntries(messages: AgentMessage[]): ChatEntry[] {
+  const entries: ChatEntry[] = []
+  const toolNames = new Map<string, string>()
+  for (const message of messages) {
+    for (const block of message.content) {
+      switch (block.type) {
+        case 'text':
+          entries.push({
+            kind: message.role === 'user'
+              ? 'user'
+              : 'assistant',
+            text: block.text,
+          })
+          break
+        case 'thinking':
+          entries.push({ kind: 'thinking', text: block.text })
+          break
+        case 'tool_use':
+          toolNames.set(block.id, block.name)
+          entries.push({
+            kind: 'tool',
+            name: block.name,
+            inputPreview: preview(JSON.stringify(block.input) ?? ''),
+          })
+          break
+        case 'tool_result':
+          entries.push({
+            kind: 'toolResult',
+            name: toolNames.get(block.toolUseId) ?? '工具',
+            ok: !block.isError,
+            duration: '',
+            preview: preview(block.output),
+          })
+          break
+      }
+    }
+  }
+  return entries
+}
+
+async function loadHistory(): Promise<void> {
+  try {
+    state.entries = historyToEntries(await sigma().history())
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 跨会话检索:只认最后一次请求的结果,避免快速输入时旧结果覆盖新结果 */
+let searchSeq = 0
+
+export async function searchAcrossSessions(query: string): Promise<void> {
+  const q = query.trim()
+  const seq = ++searchSeq
+  if (!q) {
+    state.searchResults = []
+    return
+  }
+  try {
+    const hits = await sigma().searchSessions(q)
+    // 当前会话的命中已经由日志区过滤展示,这里只留其他会话,避免重复
+    const others = hits.filter(hit => hit.sessionId !== state.snapshot?.sessionId)
+    if (seq === searchSeq)
+      state.searchResults = others
+  }
+  catch (error) {
+    if (seq === searchSeq)
+      state.searchResults = []
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 点搜索结果:跳到那个会话(历史由 session-changed 分支重新装载) */
+export async function openSearchHit(hit: SessionSearchHit): Promise<void> {
+  state.searchQuery = ''
+  state.searchResults = []
+  await resumeSession(hit.sessionId)
+}
+
+async function refreshSnapshot(): Promise<void> {
+  state.snapshot = await sigma().snapshot()
+}
+
+export async function refreshSessions(): Promise<void> {
+  try {
+    state.sessions = await sigma().listSessions()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+async function loadModels(): Promise<void> {
+  try {
+    state.models = await sigma().getModels()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 拉取模型入口档案列表 */
+export async function loadProfiles(): Promise<void> {
+  try {
+    state.profiles = await sigma().listModelProfiles()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 保存入口档案;启用中的入口同步兜底模型到引擎。返回是否成功 */
+export async function saveProfile(profile: ModelProfile): Promise<boolean> {
+  try {
+    await sigma().saveModelProfile(profile)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return false
+  }
+  if (profile.id === state.profiles?.activeProfileId && profile.fallbackModel) {
+    try {
+      await sigma().setFallbackModel(profile.fallbackModel)
+    }
+    catch (error) {
+      pushError(error instanceof Error
+        ? error.message
+        : String(error))
+    }
+  }
+  await loadProfiles()
+  return true
+}
+
+export async function removeProfile(id: string): Promise<void> {
+  try {
+    await sigma().removeModelProfile(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await loadProfiles()
+}
+
+/** 启用入口并刷新档案/模型/快照 */
+export async function activateProfile(id: string, modelId?: string): Promise<void> {
+  try {
+    await sigma().activateModelProfile(id, modelId)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await Promise.all([
+    loadProfiles(),
+    loadModels(),
+    refreshSnapshot(),
+  ])
+}
+
+/** 一键获取网关模型列表;失败抛错,由调用方展示行内错误 */
+export async function fetchModels(baseURL: string, apiKey: string): Promise<string[]> {
+  return await sigma().fetchProviderModels({ baseURL, apiKey })
+}
+
+function handleEvent(event: EngineEvent): void {
+  switch (event.type) {
+    case 'user-message':
+      pushEntry({ kind: 'user', text: event.text })
+      break
+    case 'agent-event': {
+      const e = event.event
+      switch (e.type) {
+        case 'text_delta':
+          state.streaming.text += e.text
+          break
+        case 'thinking_delta':
+          state.streaming.thinking += e.text
+          break
+        case 'tool_use':
+          flushStreaming()
+          state.activeTool = e.name
+          pushEntry({
+            kind: 'tool',
+            name: e.name,
+            inputPreview: preview(JSON.stringify(e.input) ?? ''),
+          })
+          break
+        case 'tool_result':
+          state.activeTool = null
+          pushEntry({
+            kind: 'toolResult',
+            name: e.name,
+            ok: !e.isError,
+            duration: formatDuration(e.durationMs),
+            preview: preview(e.preview ?? ''),
+          })
+          break
+        case 'usage':
+          state.totals.inputTokens += e.usage.inputTokens
+          state.totals.outputTokens += e.usage.outputTokens
+          break
+        case 'message_stop':
+          flushStreaming()
+          break
+      }
+      break
+    }
+    case 'turn-end': {
+      const s = event.summary
+      pushEntry({
+        kind: 'summary',
+        text: `迭代 ${s.iterations} 轮 · in ${s.usage.inputTokens} / out ${s.usage.outputTokens} · 累计 in ${state.totals.inputTokens} / out ${state.totals.outputTokens}${s.autoCompacted ? ' · 已压缩上下文' : ''}`,
+      })
+      void refreshSnapshot()
+      void refreshSessions()
+      break
+    }
+    case 'turn-error':
+      discardStreaming()
+      pushError(event.message)
+      if (event.auth === true)
+        state.setupNeeded = true
+      break
+    case 'busy':
+      state.busy = event.busy
+      if (!event.busy) {
+        discardStreaming()
+        // 回合已结束仍未答复的权限弹窗视为过期(abort 会 cancelAll)
+        state.permission = null
+      }
+      break
+    case 'permission-request':
+      state.permission = { requestId: event.requestId, request: event.request }
+      break
+    case 'notice':
+      pushNotice(event.level, event.text)
+      break
+    case 'session-changed': {
+      // 首条消息生成标题时也会走这里:同会话只更新标题,不能清空刚上屏的日志
+      const switching = state.snapshot?.sessionId !== event.sessionId
+      if (state.snapshot) {
+        state.snapshot.sessionId = event.sessionId
+        state.snapshot.title = event.title
+        state.snapshot.messageCount = event.messageCount
+        state.snapshot.contextTokens = event.contextTokens
+      }
+      if (switching) {
+        state.entries.length = 0
+        discardStreaming()
+        state.totals.inputTokens = 0
+        state.totals.outputTokens = 0
+        disarmRemoveSession()
+        // 切到别的会话:把它的历史装载回来,否则日志区是空的(搜索也就什么都搜不到)
+        void loadHistory()
+      }
+      // 命令(/model 等)只换状态不换会话,快照同样需要刷新
+      void refreshSnapshot()
+      void refreshSessions()
+      break
+    }
+  }
+}
+
+let connected = false
+
+/** 订阅引擎事件流,应用启动时调用一次 */
+export function connectEvents(): void {
+  if (connected)
+    return
+  connected = true
+  sigma().onEngineEvent(handleEvent)
+}
+
+/** 从引擎读取当前权限模式(bootstrap 一次,后续经 setPermissionMode 同步) */
+async function loadPermissionMode(): Promise<void> {
+  try {
+    state.permissionMode = await sigma().getPermissionMode()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 启动:拉快照/模型/会话列表;凭证未配置则自动弹设置 */
+export async function bootstrap(): Promise<void> {
+  connectEvents()
+  await refreshSnapshot()
+  await Promise.all([
+    loadModels(),
+    refreshSessions(),
+    loadProfiles(),
+    loadPermissionMode(),
+    loadGroupMeta(),
+  ])
+  if (state.snapshot && !state.snapshot.authConfigured)
+    state.credentialsDialogVisible = true
+}
+
+/** 把附件拼成文本块追加在输入之后:每个附件一个 fenced code block */
+function composeMessage(text: string): string {
+  if (state.attachments.length === 0)
+    return text
+  let payload = text
+  for (const a of state.attachments) {
+    payload += `\n\n[附件 ${a.name} (${a.path})${a.truncated ? ' · 已截断' : ''}]\n\`\`\`\n${a.content}\n\`\`\``
+  }
+  return payload
+}
+
+/** 发送输入:有附件时组装最终 payload,发送开始即清空附件与输入框 */
+export async function sendMessage(text: string): Promise<void> {
+  if (state.busy || (!text.trim() && state.attachments.length === 0))
+    return
+  const payload = composeMessage(text)
+  state.input = ''
+  try {
+    const pending = sigma().send(payload)
+    state.attachments = []
+    await pending
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+  void refreshSnapshot()
+}
+
+/** 执行斜杠命令;命令输出经引擎 notice 事件上屏,无需额外处理 */
+export async function runCommand(raw: string): Promise<void> {
+  try {
+    const { handled } = await sigma().runCommand(raw)
+    if (!handled)
+      pushNotice('info', `未识别的命令:${raw}`)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 弹出文件选择器并把选中文件读为附件;单个读取失败不影响其余 */
+export async function addAttachments(): Promise<void> {
+  let picked: PickedFile[]
+  try {
+    picked = await sigma().pickFiles()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  for (const file of picked) {
+    try {
+      state.attachments.push(await sigma().readFileContent(file.path))
+    }
+    catch (error) {
+      pushError(`读取附件失败:${error instanceof Error
+        ? error.message
+        : String(error)}`)
+    }
+  }
+}
+
+export function removeAttachment(path: string): void {
+  state.attachments = state.attachments.filter(a => a.path !== path)
+}
+
+/** 切换权限模式:引擎侧会发 notice,这里同步本地状态并刷新快照 */
+export async function setPermissionMode(mode: PermissionMode): Promise<void> {
+  try {
+    await sigma().setPermissionMode(mode)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  state.permissionMode = mode
+  pushNotice('info', `权限模式:${PERMISSION_MODE_LABELS[mode]}`)
+  void refreshSnapshot()
+}
+
+/** 切换工作目录:引擎侧重建会话与工具面,快照需刷新以拿到新 cwd */
+export async function setWorkingDirectory(dir: string): Promise<void> {
+  try {
+    await sigma().setWorkingDirectory(dir)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  void refreshSnapshot()
+}
+
+/** 弹出目录选择器并把选中目录设为工作目录;取消则不动作 */
+export async function addWorkingDirectory(): Promise<void> {
+  let dir: string | null
+  try {
+    dir = await sigma().pickDirectory()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  if (!dir)
+    return
+  await setWorkingDirectory(dir)
+}
+
+export async function abort(): Promise<void> {
+  await sigma().abort()
+}
+
+export async function newSession(cwd?: string): Promise<void> {
+  try {
+    await sigma().newSession(cwd)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await refreshSessions()
+  void refreshSnapshot()
+}
+
+/** 新建组:选一个工作目录 → 该目录下起一个新会话(不动当前会话的归属) */
+export async function newGroup(): Promise<void> {
+  let dir: string | null
+  try {
+    dir = await sigma().pickDirectory()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  if (!dir)
+    return
+  await newSession(dir)
+}
+
+/** 在资源管理器里定位凭证文件(按用户配置的路径;文件不存在则打开其所在目录) */
+export async function openCredentialsFolder(): Promise<void> {
+  try {
+    await sigma().showCredentialsFolder()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 选一个已有的 credentials.json 并切换过去;校验失败由引擎报错 */
+export async function chooseCredentialsPath(): Promise<void> {
+  let path: string | null
+  try {
+    path = await sigma().pickCredentialsFile()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  if (!path)
+    return
+  try {
+    await sigma().setCredentialsPath(path)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  pushNotice('info', `凭证文件位置已改为 ${path}`)
+  void refreshSnapshot()
+}
+
+export async function resumeSession(id: string): Promise<void> {
+  try {
+    await sigma().resumeSession(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 会话删除按钮进入待确认状态 */
+export function armRemoveSession(id: string): void {
+  state.armedRemoveSessionId = id
+}
+
+export function disarmRemoveSession(): void {
+  state.armedRemoveSessionId = null
+}
+
+/** 删除会话(引擎侧删当前会话会自动重置并发 session-changed) */
+export async function removeSession(id: string): Promise<void> {
+  try {
+    await sigma().removeSession(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  disarmRemoveSession()
+  await refreshSessions()
+}
+
+const COLLAPSED_KEY = 'sigma-collapsed-groups'
+
+/** 启动时恢复收起的组 */
+export function initCollapsedGroups(): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]') as unknown
+    if (Array.isArray(raw))
+      state.collapsedGroups = raw.filter((key): key is string => typeof key === 'string')
+  }
+  catch {
+    state.collapsedGroups = []
+  }
+}
+
+export function isGroupCollapsed(cwd: string): boolean {
+  return state.collapsedGroups.includes(cwd)
+}
+
+/** 展开/收起一个组,写 localStorage */
+export function toggleGroupCollapsed(cwd: string): void {
+  state.collapsedGroups = isGroupCollapsed(cwd)
+    ? state.collapsedGroups.filter(key => key !== cwd)
+    : [...state.collapsedGroups, cwd]
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify(state.collapsedGroups))
+  }
+  catch {
+    // 隐私模式等写不进去时不影响功能
+  }
+}
+
+/** 组元数据(名字/置顶)统一走引擎写 config.json;null 表示清除 */
+async function applyGroupMeta(cwd: string, meta: GroupMeta | null): Promise<boolean> {
+  try {
+    state.groupMeta = await sigma().setGroupMeta(cwd, meta)
+    return true
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return false
+  }
+}
+
+async function loadGroupMeta(): Promise<void> {
+  try {
+    state.groupMeta = await sigma().getGroupMeta()
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 改组名(空串恢复目录名),置顶状态保留 */
+export async function renameGroup(cwd: string, name: string): Promise<void> {
+  const current = state.groupMeta[cwd]
+  const trimmed = name.trim()
+  await applyGroupMeta(cwd, {
+    ...(trimmed
+      ? { name: trimmed }
+      : {}),
+    ...(current?.pinnedAt
+      ? { pinnedAt: current.pinnedAt }
+      : {}),
+  })
+}
+
+/** 置顶 / 取消置顶,组名保留 */
+export async function toggleGroupPinned(cwd: string): Promise<void> {
+  const current = state.groupMeta[cwd]
+  const name = current?.name
+  if (current?.pinnedAt) {
+    await applyGroupMeta(cwd, name
+      ? { name }
+      : null)
+    return
+  }
+  await applyGroupMeta(cwd, {
+    ...(name
+      ? { name }
+      : {}),
+    pinnedAt: Date.now(),
+  })
+}
+
+/** 在资源管理器打开该组的工作目录 */
+export async function openGroupFolder(cwd: string): Promise<void> {
+  if (!cwd) {
+    pushError('该组没有记录工作目录')
+    return
+  }
+  try {
+    await sigma().openPath(cwd)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 删除整组:删掉组内所有会话文件(含当前会话时引擎会重置),并清掉组名/置顶 */
+export async function removeGroup(cwd: string): Promise<void> {
+  const ids = state.sessions
+    .filter(s => (s.cwd ?? '') === cwd)
+    .map(s => s.id)
+  for (const id of ids) {
+    try {
+      await sigma().removeSession(id)
+    }
+    catch (error) {
+      pushError(error instanceof Error
+        ? error.message
+        : String(error))
+      return
+    }
+  }
+  disarmRemoveSession()
+  await applyGroupMeta(cwd, null)
+  await refreshSessions()
+  void refreshSnapshot()
+}
+
+export async function addModel(id: string): Promise<void> {
+  try {
+    await sigma().addModel(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await loadModels()
+  await refreshSnapshot()
+}
+
+export async function removeModel(id: string): Promise<void> {
+  try {
+    await sigma().removeModel(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await loadModels()
+}
+
+export async function switchModel(id: string): Promise<void> {
+  try {
+    await sigma().switchModel(id)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  await loadModels()
+  await refreshSnapshot()
+}
+
+export async function saveCredentials(authToken: string, baseURL: string): Promise<void> {
+  try {
+    await sigma().saveCredentials({
+      ...(authToken
+        ? { authToken }
+        : {}),
+      ...(baseURL
+        ? { baseURL }
+        : {}),
+    })
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+    return
+  }
+  state.credentialsDialogVisible = false
+  state.setupNeeded = false
+  await refreshSnapshot()
+}
+
+export function resolvePermission(id: string, allow: boolean): void {
+  state.permission = null
+  sigma().resolvePermission(id, allow)
+}

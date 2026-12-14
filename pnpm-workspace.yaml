@@ -3,4 +3,5 @@ trustPolicy: no-downgrade
 shellEmulator: true
 
 allowBuilds:
+  electron: true
   esbuild: true

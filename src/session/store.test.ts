@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { UsageTracker } from '../core/usage'
-import { estimateTokens, listSessions, loadSessionFile, saveSession } from './store'
+import { estimateTokens, listSessions, loadSessionFile, saveSession, searchSessions } from './store'
 import { createSession } from './types'
 
 function sampleMessages(): AgentMessage[] {
@@ -53,7 +53,7 @@ function sampleMessages(): AgentMessage[] {
 describe('sessionStore', () => {
   it('roundtrips a session field by field', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sigma-sess-'))
-    const session = createSession()
+    const session = createSession('/tmp/project-a')
     session.messages = sampleMessages()
 
     const file = await saveSession(session, dir)
@@ -61,6 +61,7 @@ describe('sessionStore', () => {
 
     expect(restored.id).toBe(session.id)
     expect(restored.createdAt).toBe(session.createdAt)
+    expect(restored.cwd).toBe('/tmp/project-a')
     expect(restored.messages).toEqual(session.messages)
   })
 
@@ -113,7 +114,7 @@ describe('sessionStore', () => {
 
   it('lists sessions by recency and flags corrupt files', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sigma-sess-'))
-    const a = createSession()
+    const a = createSession('/tmp/project-a')
     a.messages = [
       {
         role: 'user',
@@ -129,6 +130,7 @@ describe('sessionStore', () => {
     expect(summaries.some(s => s.messageCount === -1 && s.preview.includes('损坏'))).toBe(true)
     const good = summaries.find(s => s.messageCount === 1)
     expect(good?.preview).toContain('第一个会话')
+    expect(good?.cwd).toBe('/tmp/project-a')
   })
 
   it('estimates tokens at chars/4 for threshold checks', () => {
@@ -144,5 +146,71 @@ describe('sessionStore', () => {
       },
     ]
     expect(estimateTokens(messages)).toBe(100)
+  })
+
+  it('finds a keyword across sessions and skips corrupt files', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-search-'))
+    const hit = createSession('/tmp/project-a')
+    hit.title = '储能大屏'
+    hit.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '帮我看看   PCS   设备状态' },
+        ],
+      },
+      {
+        role: 'assistant',
+        content: [
+          {
+            type: 'tool_use',
+            id: 'tu1',
+            name: 'FSRead',
+            input: {
+              path: 'pcs.ts',
+            },
+          },
+        ],
+      },
+    ]
+    await saveSession(hit, dir)
+    const miss = createSession('/tmp/project-b')
+    miss.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '完全无关的内容' },
+        ],
+      },
+    ]
+    await saveSession(miss, dir)
+    await writeFile(join(dir, 'corrupt.json'), 'not-json', 'utf8')
+
+    const results = await searchSessions('设备状态', dir)
+    expect(results).toHaveLength(1)
+    expect(results[0]?.sessionId).toBe(hit.id)
+    expect(results[0]?.title).toBe('储能大屏')
+    expect(results[0]?.cwd).toBe('/tmp/project-a')
+    expect(results[0]?.snippet).toContain('设备状态')
+
+    // 工具入参也在检索范围内(同一会话的两条消息各算一处)
+    const byInput = await searchSessions('pcs.ts', dir)
+    expect(byInput).toHaveLength(1)
+    expect(byInput[0]?.sessionId).toBe(hit.id)
+
+    // 工具名同样可检索
+    expect((await searchSessions('FSRead', dir)).length).toBe(1)
+    expect(await searchSessions('   ', dir)).toEqual([])
+  })
+})
+
+describe('compressTitle', () => {
+  it('picks the first non-empty line, collapses whitespace and truncates', async () => {
+    const { compressTitle } = await import('./store')
+    expect(compressTitle('  帮我重构\n\n一下 loop 模块  ')).toBe('帮我重构 一下 loop 模块')
+    const long = compressTitle('a'.repeat(40))
+    expect(long.length).toBe(25)
+    expect(long.endsWith('…')).toBe(true)
+    expect(compressTitle('   ')).toBe('新会话')
   })
 })

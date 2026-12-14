@@ -14,6 +14,8 @@ export interface MockTurn {
   usage?: TokenUsage
   /** 结尾不发 message_stop,用于模拟流中断(测试 loop 必须抛错) */
   omitStop?: boolean
+  /** 本轮直接抛错(模拟模型不存在/网关故障,测试兜底重试) */
+  failWith?: string
 }
 
 /** 脚本化模型客户端:loop 的全部测试都靠它,不碰网络 */
@@ -27,6 +29,9 @@ export class MockModelClient implements ModelClient {
     if (!turn)
       throw new Error(`MockModelClient: script exhausted at turn ${this.cursor}`)
     this.cursor++
+
+    if (turn.failWith)
+      throw new Error(turn.failWith)
 
     if (turn.text)
       yield { type: 'text_delta', text: turn.text }

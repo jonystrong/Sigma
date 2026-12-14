@@ -10,12 +10,22 @@ export interface CommandContext {
   session: Session
   tracker: UsageTracker
   deps: TurnDeps
+  /** 输出一行或多行文本(由 UI 层决定呈现方式,命令内禁止直接 console) */
+  print: (text: string) => void
   /** 退出 REPL(由 /exit 等触发) */
   exit: () => void
   /** 清空会话并重置账本(新会话,旧文件保留在盘上) */
   clear: () => void
   /** 交互式选择并恢复历史会话 */
   resume: () => Promise<void>
+  /** 把模型选择持久化到 ~/.sigma/config.json 的 model 字段 */
+  persistModel: (id: string) => Promise<void>
+  /** 把用户自定义模型列表持久化到 config.json 的 models 字段 */
+  persistModelList: (models: string[]) => Promise<void>
+  /** 用户自定义模型列表(可变;/model add|remove 会同步更新) */
+  modelCandidates: string[]
+  /** 交互式配置网关凭证(token/baseURL,写入 credentials.json 并重建客户端) */
+  login: () => Promise<void>
 }
 
 export interface CommandSpec {
@@ -24,6 +34,77 @@ export interface CommandSpec {
   description: string
   usage?: string
   run: (ctx: CommandContext, args: string[]) => Promise<void> | void
+}
+
+function showModels(ctx: CommandContext): void {
+  ctx.print(`当前模型:${ctx.deps.modelId}`)
+  ctx.print(`我的模型:${ctx.modelCandidates.join(' / ') || '(空,用 /model add <id> 添加)'}`)
+  ctx.print('管理:/model add <id> · /model remove <id> · 切换:/model <id>')
+}
+
+async function addModel(ctx: CommandContext, target?: string): Promise<void> {
+  if (!target) {
+    ctx.print('用法:/model add <model-id>')
+    return
+  }
+  if (ctx.modelCandidates.includes(target)) {
+    ctx.print(`${target} 已在列表中;当前:${ctx.modelCandidates.join(' / ')}`)
+    return
+  }
+  const models = [...ctx.modelCandidates, target]
+  try {
+    await ctx.persistModelList(models)
+    ctx.modelCandidates = models
+    ctx.print(`已添加 ${target};当前列表:${models.join(' / ')}`)
+  }
+  catch (error) {
+    ctx.print(`添加失败(持久化写入出错): ${error instanceof Error
+      ? error.message
+      : String(error)}`)
+  }
+}
+
+async function removeModel(ctx: CommandContext, target?: string): Promise<void> {
+  if (!target) {
+    ctx.print('用法:/model remove <model-id>')
+    return
+  }
+  if (!ctx.modelCandidates.includes(target)) {
+    ctx.print(`列表中没有 ${target};当前:${ctx.modelCandidates.join(' / ') || '(空)'}`)
+    return
+  }
+  const models = ctx.modelCandidates.filter(id => id !== target)
+  try {
+    await ctx.persistModelList(models)
+    ctx.modelCandidates = models
+    const note = ctx.deps.modelId === target
+      ? '(当前模型不受影响)'
+      : ''
+    ctx.print(`已移除 ${target};当前列表:${models.join(' / ') || '(空)'}${note}`)
+  }
+  catch (error) {
+    ctx.print(`移除失败(持久化写入出错): ${error instanceof Error
+      ? error.message
+      : String(error)}`)
+  }
+}
+
+async function switchModel(ctx: CommandContext, switchTo: string): Promise<void> {
+  ctx.deps.modelId = switchTo
+  try {
+    await ctx.persistModel(switchTo)
+    if (!ctx.modelCandidates.includes(switchTo)) {
+      const models = [...ctx.modelCandidates, switchTo]
+      await ctx.persistModelList(models)
+      ctx.modelCandidates = models
+    }
+    ctx.print(`模型已切换:${switchTo}(已持久化,下一回合生效)`)
+  }
+  catch (error) {
+    ctx.print(`模型已切换:${switchTo}(下一回合生效;持久化失败: ${error instanceof Error
+      ? error.message
+      : String(error)})`)
+  }
 }
 
 /** 帮助文本的操作节(命令节由 formatCommandHelp 从规格表生成) */
@@ -42,8 +123,8 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: 'help',
     description: '显示命令与操作帮助',
-    run: () => {
-      console.log(`${formatCommandHelp()}\n\n${HELP_OPERATIONS}`)
+    run: (ctx) => {
+      ctx.print(`${formatCommandHelp()}\n\n${HELP_OPERATIONS}`)
     },
   },
   {
@@ -55,6 +136,13 @@ export const COMMANDS: CommandSpec[] = [
     },
   },
   {
+    name: 'login',
+    description: '交互式配置网关凭证(token 与 baseURL,写入 credentials.json 并立即生效)',
+    run: async (ctx) => {
+      await ctx.login()
+    },
+  },
+  {
     name: 'cost',
     description: '显示当前会话累计用量(从 assistant 消息内嵌 usage 汇总)',
     run: (ctx) => {
@@ -63,7 +151,7 @@ export const COMMANDS: CommandSpec[] = [
       const cacheInfo = cached
         ? ` · cache read ${snap.cacheReadTokens ?? 0} / write ${snap.cacheCreationTokens ?? 0}`
         : ''
-      console.log(`会话 ${ctx.session.id.slice(0, 8)} · ${ctx.session.messages.length} 条消息 · in ${snap.inputTokens} / out ${snap.outputTokens} tokens${cacheInfo}`)
+      ctx.print(`会话 ${ctx.session.id.slice(0, 8)} · ${ctx.session.messages.length} 条消息 · in ${snap.inputTokens} / out ${snap.outputTokens} tokens${cacheInfo}`)
     },
   },
   {
@@ -75,16 +163,23 @@ export const COMMANDS: CommandSpec[] = [
   },
   {
     name: 'model',
-    description: '查看或切换模型',
-    usage: '/model [<model-id>]',
-    run: (ctx, args) => {
-      const target = args[0]
-      if (!target) {
-        console.log(`当前模型:${ctx.deps.modelId}`)
+    description: '管理你的模型列表:查看 / add 添加 / remove 删除 / 直接切换',
+    usage: '/model [add|remove] [<model-id>]',
+    run: async (ctx, args) => {
+      const [sub, target] = args
+      if (!sub) {
+        showModels(ctx)
         return
       }
-      ctx.deps.modelId = target
-      console.log(`模型已切换:${target}(下一回合生效)`)
+      if (sub === 'add') {
+        await addModel(ctx, target)
+        return
+      }
+      if (sub === 'remove') {
+        await removeModel(ctx, target)
+        return
+      }
+      await switchModel(ctx, sub)
     },
   },
   {
@@ -94,15 +189,15 @@ export const COMMANDS: CommandSpec[] = [
     run: (ctx, args) => {
       const target = args[0] as PermissionMode | undefined
       if (!target) {
-        console.log(`当前模式:${ctx.deps.permissions.mode};可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
+        ctx.print(`当前模式:${ctx.deps.permissions.mode};可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
         return
       }
       if (!(target in PERMISSION_ORDER)) {
-        console.log(`未知模式 "${target}";可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
+        ctx.print(`未知模式 "${target}";可选:${Object.keys(PERMISSION_ORDER).join(' / ')}`)
         return
       }
       ctx.deps.permissions.mode = target
-      console.log(`权限模式已切换:${target}(下一回合生效)`)
+      ctx.print(`权限模式已切换:${target}(下一回合生效)`)
     },
   },
   {
@@ -110,7 +205,7 @@ export const COMMANDS: CommandSpec[] = [
     description: '清空当前会话(开始新会话;旧会话文件保留)',
     run: (ctx) => {
       ctx.clear()
-      console.log('已开始新会话(用量账本一并重置)')
+      ctx.print('已开始新会话(用量账本一并重置)')
     },
   },
 ]

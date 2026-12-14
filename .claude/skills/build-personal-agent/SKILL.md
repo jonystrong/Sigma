@@ -282,6 +282,14 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-14 | 输入栏重构:textarea 自动扩高(上限 10 行)、面板级 focus 态、工具栏(＋添加下拉=上传文件/添加工作目录、命令下拉、模型切换、模式自定义下拉与命令菜单同款样式、发送⇄停止);`添加工作目录` = 引擎 `setWorkingDirectory`(cwd/分支/系统提示词跟随并持久化到 config.cwd) | 用户要求;工作目录持久化进 config.json 单一配置源
+- 2026-12-14 | 桌面 UI v2:无边框自定义标题栏(窗口控制走 `sigma:window-control` IPC)、明暗主题(CSS 变量 + localStorage)、会话删除二次确认(engine.removeSession,删当前会话自动重置)、模型配置页(入口档案 CRUD + 一键获取 /v1/models + 模型映射 + 兜底模型;回合失败非认证/非中断时引擎自动回滚重试一次) | 用户逐条要求;Windows EPERM 坑:rename 被杀软占用会失败,原子写改为退避重试+copy 兜底(src/fs/atomic.ts)
+- 2026-12-14 | Agent 能力抽离为框架无关接口层:`src/agent/types.ts`(`AgentEngine` 接口:sendMessage/abort/session/模型/凭证/权限 resolve)+ `createAgentEngine` 工厂;桌面端 = Electron 主进程托管引擎(`desktop/main`,IPC `sigma:*`)+ preload `contextBridge`(`window.sigma`)+ Vue 渲染层(`desktop/renderer`);CLI(Ink)保持独立未迁移 | 用户要求"能力抽离成接口 + Vue 单独写 UI + Electron 桌面端";依赖 electron/electron-vite/vue/@vitejs/plugin-vue;打包安装器(electron-builder)未引入,暂以 desktop:dev/build 运行
+- 2026-12-12 | REPL 内交互式凭证配置:未配置时启动即引导输入 token(打码)/baseURL(回车用默认网关),`/login` 随时重配;保存后重建客户端(clientRef 注入主循环/子代理/摘要)并刷新横幅 | 用户要求"在命令窗口直接根据提示输入 token 和 baseURL"
+- 2026-12-12 | 认证只保留 `~/.sigma/credentials.json` 一条路:删除 Anthropic 平台登录(ant auth login)/环境变量的引导与 fallback 指引;模型列表用户自定义管理(`/model add|remove <id>` 持久化到 config.json 的 models,`/model <id>` 切换时自动加入列表) | 用户要求"删除登录 anthropic 认证的步骤,允许用户自己定义添加模型"
+- 2026-12-12 | 凭证实装 `~/.sigma/credentials.json`(authToken/apiKey/baseURL,file 优先于环境变量),认证失败时报错内嵌补救指引与网关示例 | 用户实测 REPL 报未认证:其终端无 ANTHROPIC_AUTH_TOKEN(网关配置只存在于 Claude Code 会话 env,不传给用户 shell);落实 §3 蓝图中既定的 credentials.json 存储
+- 2026-12-12 | CLI 界面改用 Ink(React)渲染,推翻本文 §2 "readline + 手写 ANSI、不引入 ink"的默认 | 用户明确要求"添加 Ink 框架生成命令行 UI";架构不受影响:core 仍纯净,Ink 只落在 cli/ 边界(命令式 loop 经 UiStore 桥接响应式渲染);新增依赖 ink + react
+- 2026-12-12 | 模型自定义持久化:`~/.sigma/config.json`(model/models/permissionMode/baseURL),解析优先级 flag > config > env > 默认;`/model <id>` 切换并写回 | 用户反馈"模型不能自定义";config 显式选择压过环境变量(环境变量可能被外部注入坏值)
 - 2026-12-12 | M2-M6 全部完成:会话持久化/`/cost`/`/resume`、命令规格表单一来源、compaction(双阈值+双 Summarizer+安全切点)、系统提示词组装(AGENTS/CLAUDE 祖先链+git 快照)、edit/glob/grep、web_fetch/web_search/todo/node_repl、子代理(禁递归+32 轮)、hooks(函数+shell 退出码协议)、MCP stdio(延迟载入、失败显式跳过)、tool_search 延迟加载、按行渲染缓冲;115 测试全绿+真实 API 验收通过 | 项目主体完工,后续按需增量打磨
 - 2026-12-12 | 压缩产物(system 续接消息)由 Anthropic 适配器合并进 system 参数下发 | Messages API 不允许 messages[0] 为 system;合并后保留侧仍是合法前缀(切点只落纯文本 user 消息)
 - 2026-12-12 | MCP 工具 requiredPermission 一律 dangerFullAccess、入参 z.custom 透传(toJSONSchema 由注册表兜底宽松 object)| MCP 能力未知,保守默认;依赖 @modelcontextprotocol/sdk(skill §2 预批)

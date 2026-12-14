@@ -4,9 +4,11 @@ import type { ModelClient, ModelRequest } from './types'
 import Anthropic from '@anthropic-ai/sdk'
 
 export interface AnthropicClientConfig {
-  /** 缺省时 SDK 自动解析 ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN / ant auth profile */
+  /** Anthropic API 密钥(x-api-key 头,部分网关使用) */
   apiKey?: string
-  /** 可换网关;缺省读 ANTHROPIC_BASE_URL */
+  /** Bearer 令牌(Authorization 头,网关常用) */
+  authToken?: string
+  /** 模型网关地址 */
   baseURL?: string
   maxRetries?: number
 }
@@ -28,6 +30,9 @@ export class AnthropicClient implements ModelClient {
     this.client = new Anthropic({
       ...(config.apiKey
         ? { apiKey: config.apiKey }
+        : {}),
+      ...(config.authToken
+        ? { authToken: config.authToken }
         : {}),
       ...(config.baseURL
         ? { baseURL: config.baseURL }

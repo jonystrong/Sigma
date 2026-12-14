@@ -157,7 +157,7 @@ describe('summarizers', () => {
     const client = new MockModelClient([
       { text: '压缩后的摘要' },
     ])
-    const summary = await new ModelSummarizer(client, () => 'mock').summarize([
+    const summary = await new ModelSummarizer(() => client, () => 'mock').summarize([
       plainUser('长对话'),
     ])
 

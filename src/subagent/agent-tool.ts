@@ -14,7 +14,8 @@ const SUBAGENT_SYSTEM = [
 ].join('\n')
 
 export interface AgentToolDeps {
-  client: ModelClient
+  /** getter:让 /login 重建的客户端与 /model 切换同步作用于子代理 */
+  getClient: () => ModelClient
   /** getter:让 /model 切换同步作用于子代理 */
   getModelId: () => string
   system?: string
@@ -55,7 +56,7 @@ export function createAgentTool(deps: AgentToolDeps): ToolSpec {
       const session = createSession()
       const tracker = new UsageTracker()
       const summary = await runTurn(session, input.prompt, {
-        model: deps.client,
+        model: deps.getClient(),
         modelId: deps.getModelId(),
         system: deps.system ?? SUBAGENT_SYSTEM,
         maxTokens: deps.maxTokens ?? 16000,

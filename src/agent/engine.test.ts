@@ -1,0 +1,441 @@
+import type { MockTurn } from '../model/mock'
+import type { ToolSpec } from '../tools/types'
+import type { EngineEvent } from './types'
+// @env node
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
+import { MockModelClient } from '../model/mock'
+import { defineTool } from '../tools/registry'
+import { createAgentEngine } from './engine'
+
+function fakeTool(name: string, requiredPermission: ToolSpec['requiredPermission'], output: string): ToolSpec {
+  return defineTool({
+    name,
+    description: `fake ${name}`,
+    schema: z.object({
+      path: z.string(),
+    }),
+    requiredPermission,
+    async execute(input) {
+      return { output: `${output}:${input.path}` }
+    },
+  })
+}
+
+async function makeEngine(script: MockTurn[], toolSpecs: ToolSpec[] = []) {
+  const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+  const events: EngineEvent[] = []
+  const engine = await createAgentEngine({
+    cwd: dir,
+    sessionsDir: dir,
+    configPath: join(dir, 'config.json'),
+    credentialsPath: join(dir, 'credentials.json'),
+    modelClient: new MockModelClient(script),
+    toolSpecs,
+    deferredToolSpecs: [],
+  })
+  const unsubscribe = engine.onEvent((event) => {
+    events.push(event)
+  })
+  return {
+    engine,
+    events,
+    dir,
+    unsubscribe,
+    waitFor: async (predicate: (event: EngineEvent) => boolean): Promise<EngineEvent> => {
+      await vi.waitFor(() => {
+        expect(events.some(predicate)).toBe(true)
+      })
+      return events.find(predicate) as EngineEvent
+    },
+  }
+}
+
+describe('agentEngine', () => {
+  it('streams a text-only turn and persists the session', async () => {
+    const { engine, events, dir } = await makeEngine([
+      { text: '你好' },
+    ])
+
+    const result = await engine.sendMessage('打个招呼')
+
+    expect(result.ok).toBe(true)
+    expect(events[0]).toEqual({ type: 'user-message', text: '打个招呼' })
+    expect(events.some(e => e.type === 'agent-event' && e.event.type === 'text_delta')).toBe(true)
+    expect(events.at(-1)?.type).toBe('busy')
+    expect(events.filter(e => e.type === 'busy')).toHaveLength(2)
+
+    const snapshot = engine.snapshot()
+    expect(snapshot.messageCount).toBe(2)
+    expect(snapshot.mode).toBe('workspaceWrite')
+
+    const sessionFile = await readFile(join(dir, `${snapshot.sessionId}.json`), 'utf8')
+    expect(sessionFile).toContain('打个招呼')
+  })
+
+  it('runs workspace tools without prompting and emits tool status events', async () => {
+    const { engine, events } = await makeEngine(
+      [
+        {
+          toolUse: {
+            id: 't1',
+            name: 'writer',
+            input: { path: 'a.txt' },
+          },
+        },
+        { text: 'done' },
+      ],
+      [
+        fakeTool('writer', 'workspaceWrite', 'wrote'),
+      ],
+    )
+
+    const result = await engine.sendMessage('写文件')
+
+    expect(result.ok).toBe(true)
+    const agentEvents = events
+      .filter(e => e.type === 'agent-event')
+      .map(e => (e.type === 'agent-event'
+        ? e.event
+        : null))
+    expect(agentEvents.some(a => a?.type === 'tool_result' && !a.isError)).toBe(true)
+    expect(events.some(e => e.type === 'turn-end')).toBe(true)
+  })
+
+  it('routes dangerous tools through permission-request and honors denial', async () => {
+    const { engine, events } = await makeEngine(
+      [
+        {
+          toolUse: {
+            id: 'd1',
+            name: 'danger',
+            input: { path: 'x' },
+          },
+        },
+        { text: '跳过了' },
+      ],
+      [
+        fakeTool('danger', 'dangerFullAccess', 'ran'),
+      ],
+    )
+
+    const pending = engine.sendMessage('执行危险操作')
+    const requestEvent = await vi.waitFor(async () => {
+      const found = events.find(e => e.type === 'permission-request')
+      if (!found)
+        throw new Error('waiting for permission-request')
+      return found
+    })
+    const requestId = (requestEvent as Extract<EngineEvent, { type: 'permission-request' }>).requestId
+
+    engine.resolvePermission(requestId, false)
+    const result = await pending
+
+    expect(result.ok).toBe(true)
+    const agentEvents = events
+      .filter(e => e.type === 'agent-event')
+      .map(e => (e.type === 'agent-event'
+        ? e.event
+        : null))
+    expect(agentEvents.some(a => a?.type === 'tool_result' && a.isError)).toBe(true)
+  })
+
+  it('manages the user model list persistently', async () => {
+    const { engine, dir } = await makeEngine([])
+
+    await engine.addModel('glm-4.6')
+    await engine.switchModel('glm-4.6')
+    expect(engine.getModels().models).toContain('glm-4.6')
+    expect(engine.snapshot().model).toBe('glm-4.6')
+
+    await engine.removeModel('glm-4.6')
+    expect(engine.getModels().models).not.toContain('glm-4.6')
+
+    const configRaw = await readFile(join(dir, 'config.json'), 'utf8')
+    expect(configRaw).toContain('"model": "glm-4.6"')
+  })
+
+  it('saveCredentials marks auth configured and writes the file', async () => {
+    const { engine, dir } = await makeEngine([])
+
+    expect(engine.snapshot().authConfigured).toBe(false)
+    await engine.saveCredentials({ authToken: 'sk-token', baseURL: 'https://gw.example.com/api/anthropic' })
+
+    expect(engine.snapshot().authConfigured).toBe(true)
+    expect(engine.snapshot().credentialSource).toBe('credentials.json')
+    const raw = await readFile(join(dir, 'credentials.json'), 'utf8')
+    expect(raw).toContain('sk-token')
+  })
+
+  it('setCredentialsPath switches the file, persists it and rejects bad paths', async () => {
+    const { engine, dir } = await makeEngine([])
+    expect(engine.snapshot().credentialsPath).toBe(join(dir, 'credentials.json'))
+
+    const other = join(await mkdtemp(join(tmpdir(), 'sigma-cred-')), 'cred.json')
+    await writeFile(other, JSON.stringify({ authToken: 'sk-other', baseURL: 'https://gw.example.com/api/anthropic' }), 'utf8')
+    await engine.setCredentialsPath(other)
+
+    expect(engine.getCredentialsPath()).toBe(other)
+    expect(engine.snapshot().credentialsPath).toBe(other)
+    expect(engine.snapshot().authConfigured).toBe(true)
+    const saved = JSON.parse(await readFile(join(dir, 'config.json'), 'utf8')) as { credentialsPath?: string }
+    expect(saved.credentialsPath).toBe(other)
+
+    // 路径无效时保持原值不变
+    await expect(engine.setCredentialsPath(join(dir, 'missing.json'))).rejects.toThrow(/找不到凭证文件/)
+    expect(engine.getCredentialsPath()).toBe(other)
+  })
+
+  it('setGroupMeta stores group name/pin in config.json and clears on null', async () => {
+    const { engine } = await makeEngine([])
+    const key = 'D:\\work\\demo'
+
+    let meta = await engine.setGroupMeta(key, { name: '  演示组 ', pinnedAt: 100 })
+    expect(meta[key]).toEqual({ name: '演示组', pinnedAt: 100 })
+    expect(engine.getGroupMeta()[key]).toEqual({ name: '演示组', pinnedAt: 100 })
+
+    // 只保留名字(取消置顶)时不丢名字
+    meta = await engine.setGroupMeta(key, { name: '演示组' })
+    expect(meta[key]).toEqual({ name: '演示组' })
+
+    meta = await engine.setGroupMeta(key, null)
+    expect(meta[key]).toBeUndefined()
+  })
+
+  it('newSession resets and resumeSession restores', async () => {
+    const { engine, events, dir } = await makeEngine([
+      { text: '第一轮' },
+    ])
+
+    await engine.sendMessage('第一问')
+    const firstId = engine.snapshot().sessionId
+
+    await engine.newSession()
+    const newId = engine.snapshot().sessionId
+    expect(newId).not.toBe(firstId)
+    expect(engine.snapshot().messageCount).toBe(0)
+    expect(events.some(e => e.type === 'session-changed')).toBe(true)
+
+    // 新建会话立即落盘并带 cwd:侧栏按目录分组,没有文件就出不来新组
+    const listed = await engine.listSessions()
+    expect(listed.find(s => s.id === newId)?.cwd).toBe(dir)
+    expect(listed.find(s => s.id === newId)?.messageCount).toBe(0)
+
+    await engine.resumeSession(firstId)
+    expect(engine.snapshot().sessionId).toBe(firstId)
+    expect(engine.snapshot().messageCount).toBe(2)
+
+    await expect(engine.resumeSession('ghost-id')).rejects.toThrow(/找不到会话/)
+    expect(join(dir, `${firstId}.json`)).toBeTruthy()
+
+    // 新建组:传 cwd 先切目录,新会话归属新目录,旧会话不动
+    const otherDir = await mkdtemp(join(tmpdir(), 'sigma-engine-group-'))
+    await engine.newSession(otherDir)
+    expect(engine.snapshot().cwd).toBe(otherDir)
+    const grouped = await engine.listSessions()
+    expect(grouped.find(s => s.id === engine.snapshot().sessionId)?.cwd).toBe(otherDir)
+    expect(grouped.find(s => s.id === firstId)?.cwd).toBe(dir)
+  })
+})
+
+describe('agentEngine model profiles', () => {
+  it('falls back to the configured fallback model on turn failure', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+    const configPath = join(dir, 'config.json')
+    await writeFile(configPath, JSON.stringify({
+      model: 'main-model',
+      providers: [
+        {
+          id: 'p1',
+          name: '测试入口',
+          apiKey: 'key-1',
+          baseURL: 'https://gw.example.com',
+          models: ['main-model', 'backup-model'],
+          aliases: {},
+          fallbackModel: 'backup-model',
+        },
+      ],
+      activeProviderId: 'p1',
+    }), 'utf8')
+
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath,
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([
+        { failWith: '400 模型不存在' },
+        { text: '兜底成功的回复' },
+      ]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    const result = await engine.sendMessage('随便问点什么')
+    expect(result.ok).toBe(true)
+    // 兜底重试结束后恢复主模型
+    expect(engine.snapshot().model).toBe('main-model')
+  })
+
+  it('saves, activates and removes model profiles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    const profile = {
+      id: 'mp-test',
+      name: '智谱 GLM',
+      remark: '主力',
+      website: 'https://open.bigmodel.cn',
+      apiKey: 'key-1',
+      baseURL: 'https://gw.example.com',
+      models: ['glm-5.3-flash'],
+      aliases: { 快速: 'glm-5.3-flash' },
+      fallbackModel: 'glm-5.3-flash',
+    }
+    await engine.saveModelProfile(profile)
+    expect(engine.listModelProfiles().profiles).toHaveLength(1)
+
+    await engine.activateModelProfile('mp-test', 'glm-5.3-flash')
+    const snap = engine.snapshot()
+    expect(snap.authConfigured).toBe(true)
+    expect(snap.model).toBe('glm-5.3-flash')
+
+    await engine.setFallbackModel('glm-5.3-flash')
+    expect(engine.listModelProfiles().profiles[0]?.fallbackModel).toBe('glm-5.3-flash')
+
+    await engine.removeModelProfile('mp-test')
+    expect(engine.listModelProfiles().profiles).toHaveLength(0)
+  })
+
+  it('fetchProviderModels parses /v1/models responses', async () => {
+    const { createServer } = await import('node:http')
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [
+          { id: 'm1' },
+          { id: 'm2' },
+        ],
+      }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseURL = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    const ids = await engine.fetchProviderModels({ baseURL, apiKey: 'k' })
+    expect(ids).toEqual(['m1', 'm2'])
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+})
+
+describe('agentEngine session removal', () => {
+  it('deletes a session file and resets when deleting the active one', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([
+        { text: '第一轮' },
+      ]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    await engine.sendMessage('第一问')
+    const firstId = engine.snapshot().sessionId
+
+    await engine.removeSession(firstId)
+    const sessions = await engine.listSessions()
+    expect(sessions.find(s => s.id === firstId)).toBeUndefined()
+    // 删除当前会话 → 自动重置为新会话
+    expect(engine.snapshot().sessionId).not.toBe(firstId)
+    expect(engine.snapshot().messageCount).toBe(0)
+
+    await expect(engine.removeSession(firstId)).resolves.toBeUndefined()
+  })
+})
+
+describe('agentEngine commands and permission mode', () => {
+  it('executes slash commands and reports unknown ones', async () => {
+    const { engine, events } = await makeEngine([])
+    const handled = await engine.runCommand('/cost')
+    expect(handled.handled).toBe(true)
+    expect(events.some(e => e.type === 'notice' && e.text.includes('条消息'))).toBe(true)
+
+    const unknown = await engine.runCommand('/nope')
+    expect(unknown.handled).toBe(true)
+    expect(events.some(e => e.type === 'notice' && e.text.includes('未知命令'))).toBe(true)
+
+    const plain = await engine.runCommand('普通消息不是命令')
+    expect(plain.handled).toBe(false)
+  })
+
+  it('/clear resets the session through the command path', async () => {
+    const { engine, events } = await makeEngine([
+      { text: 'ok' },
+    ])
+    await engine.sendMessage('q')
+    expect(engine.snapshot().messageCount).toBe(2)
+
+    await engine.runCommand('/clear')
+    expect(engine.snapshot().messageCount).toBe(0)
+    expect(events.some(e => e.type === 'session-changed')).toBe(true)
+  })
+
+  it('reads and switches the permission mode', async () => {
+    const { engine, events } = await makeEngine([])
+    expect(engine.getPermissionMode()).toBe('workspaceWrite')
+
+    engine.setPermissionMode('readonly')
+    expect(engine.getPermissionMode()).toBe('readonly')
+    expect(events.some(e => e.type === 'notice' && e.text.includes('权限模式已切换'))).toBe(true)
+  })
+})
+
+describe('agentEngine session title', () => {
+  it('generates a title from the first user message and broadcasts it', async () => {
+    const { engine, events } = await makeEngine([
+      { text: 'ok' },
+    ])
+    await engine.sendMessage('  帮我重构\n一下 loop 模块,这是第二行  ')
+
+    const title = engine.snapshot().title
+    expect(title).toContain('帮我重构')
+    expect(title).toContain('这是第二行')
+    expect(title!.length).toBeLessThanOrEqual(25)
+    expect(events.some(e => e.type === 'session-changed' && e.title === title)).toBe(true)
+  })
+
+  it('keeps the existing title on later messages', async () => {
+    const { engine } = await makeEngine([
+      { text: 'ok' },
+    ])
+    await engine.sendMessage('第一问')
+    const first = engine.snapshot().title
+    await engine.sendMessage('第二问完全不同的内容,不应该改变标题')
+    expect(engine.snapshot().title).toBe(first)
+  })
+})

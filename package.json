@@ -4,26 +4,37 @@
   "version": "0.0.0",
   "private": true,
   "description": "Sigma: personal agent CLI for daily dev, work, learning and research",
+  "main": "out/main/index.js",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
+    "typecheck:desktop": "tsc -p tsconfig.desktop.json --noEmit",
     "lint": "eslint --cache .",
     "knip": "knip",
     "test": "vitest --run",
     "smoke": "tsx scripts/smoke.ts",
-    "dev": "tsx src/cli/main.ts",
-    "ci": "pnpm run lint && pnpm run typecheck && pnpm run knip && pnpm run test"
+    "dev": "tsx src/cli/main.tsx",
+    "desktop:dev": "electron-vite dev",
+    "desktop:build": "electron-vite build",
+    "ci": "pnpm run lint && pnpm run typecheck && pnpm run typecheck:desktop && pnpm run knip && pnpm run test"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.20.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
+    "ink": "^8.0.0",
+    "react": "^19.3.1",
+    "vue": "^3.5.47",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
     "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@vitejs/plugin-vue": "^6.1.1",
+    "electron": "^45.7.0",
+    "electron-vite": "^6.0.0",
     "eslint": "^10.16.0",
     "eslint-plugin-slop": "^0.1.3",
     "eslint-plugin-sonarjs": "^4.2.3",

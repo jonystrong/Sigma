@@ -32,16 +32,30 @@ export async function buildSystemPrompt(ctx: PromptContext): Promise<string> {
 }
 
 async function gitSnapshot(cwd: string): Promise<string> {
+  const branch = await gitBranch(cwd)
+  if (branch === '-') {
+    return 'git:不可用或非 git 仓库'
+  }
   try {
-    const { stdout: branch } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout: 2000 })
     const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd, timeout: 2000 })
     const changed = status.trim()
       ? status.trim().split('\n').length
       : 0
-    return `git:分支 ${branch.trim()} · 变更 ${changed} 文件`
+    return `git:分支 ${branch} · 变更 ${changed} 文件`
   }
   catch {
     return 'git:不可用或非 git 仓库'
+  }
+}
+
+/** 当前分支名;非 git 环境返回 "-"(横幅/状态行复用) */
+export async function gitBranch(cwd: string): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd, timeout: 2000 })
+    return stdout.trim() || '-'
+  }
+  catch {
+    return '-'
   }
 }
 

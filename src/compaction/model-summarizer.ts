@@ -26,7 +26,8 @@ const SUMMARY_SYSTEM = [
 /** 模型摘要:复用同一个 ModelClient 跑一次廉价请求(个人 agent 的推荐默认) */
 export class ModelSummarizer implements Summarizer {
   constructor(
-    private readonly client: ModelClient,
+    /** getter:跟随 /login 重建的客户端 */
+    private readonly getClient: () => ModelClient,
     /** getter:跟随 REPL 的 /model 切换 */
     private readonly getModelId: () => string,
     private readonly maxTokens = 4096,
@@ -53,7 +54,7 @@ export class ModelSummarizer implements Summarizer {
 
     let text = ''
     let sawStop = false
-    for await (const event of this.client.stream(request)) {
+    for await (const event of this.getClient().stream(request)) {
       if (event.type === 'text_delta')
         text += event.text
       if (event.type === 'message_stop')

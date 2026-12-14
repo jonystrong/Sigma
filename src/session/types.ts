@@ -10,14 +10,21 @@ export interface Session {
   version: 1
   id: string
   createdAt: string
+  /** 会话所属工作目录(会话分组的依据);旧文件可能没有 */
+  cwd?: string
+  /** 会话标题:取首条用户消息压缩生成;空表示未生成 */
+  title?: string
   messages: AgentMessage[]
 }
 
-export function createSession(): Session {
+export function createSession(cwd?: string): Session {
   return {
     version: 1,
     id: randomUUID(),
     createdAt: new Date().toISOString(),
+    ...(cwd
+      ? { cwd }
+      : {}),
     messages: [],
   }
 }

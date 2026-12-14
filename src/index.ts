@@ -1,3 +1,5 @@
+export { createAgentEngine } from './agent/engine'
+export * from './agent/types'
 export * from './compaction/types'
 export { runTurn, type TurnDeps } from './core/loop'
 export * from './core/types'

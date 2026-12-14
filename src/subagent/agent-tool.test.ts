@@ -35,7 +35,7 @@ describe('agentTool', () => {
     ])
     const parentRegistry = makeParentRegistry()
     const agentTool = createAgentTool({
-      client,
+      getClient: () => client,
       getModelId: () => 'mock',
       parentRegistry,
     })
@@ -76,7 +76,7 @@ describe('agentTool', () => {
     ])
     const parentRegistry = makeParentRegistry()
     parentRegistry.register(createAgentTool({
-      client,
+      getClient: () => client,
       getModelId: () => 'mock',
       parentRegistry,
     }))
@@ -113,7 +113,7 @@ describe('agentTool', () => {
     ])
     const parentRegistry = makeParentRegistry()
     parentRegistry.register(createAgentTool({
-      client,
+      getClient: () => client,
       getModelId: () => 'mock',
       parentRegistry,
     }))

@@ -1,0 +1,136 @@
+/* 全局主题:暗色为默认,html.light 覆盖为亮色 */
+:root {
+  --bg: #101418;
+  --panel: #171d24;
+  --border: #2a323c;
+  --text: #d7dde3;
+  --dim: #8a949e;
+  --accent: #4cc9f0;
+  --danger: #e5484d;
+  --warn: #f5a524;
+  --ok: #4ade80;
+  /* 派生色:柔和底色 / 深色描边 / 遮罩 / 投影 */
+  --accent-soft: rgb(76 201 240 / 8%);
+  --accent-strong: rgb(76 201 240 / 14%);
+  --danger-soft: rgb(229 72 77 / 8%);
+  --danger-border: #5a2a2d;
+  --ok-border: #2f4a38;
+  --on-danger: #ffffff;
+  --overlay: rgb(0 0 0 / 55%);
+  --shadow-color: rgb(0 0 0 / 50%);
+}
+
+html.light {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: #d9dee3;
+  --text: #1a1f24;
+  --dim: #5f6b76;
+  --accent: #0a84d0;
+  --danger: #d33;
+  --warn: #b7791f;
+  --ok: #15803d;
+  --accent-soft: rgb(10 132 208 / 10%);
+  --accent-strong: rgb(10 132 208 / 16%);
+  --danger-soft: rgb(211 51 51 / 8%);
+  --danger-border: #e7bcbc;
+  --ok-border: #bfdccb;
+  --on-danger: #ffffff;
+  --overlay: rgb(0 0 0 / 30%);
+  --shadow-color: rgb(0 0 0 / 12%);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family:
+    -apple-system, 'Segoe UI', Roboto, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif;
+  font-size: 14px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+::selection {
+  background: var(--accent-strong);
+}
+
+/* 细滚动条 */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 4px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: var(--dim);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+input,
+textarea,
+select {
+  font: inherit;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  outline: none;
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+  border-color: var(--accent);
+}
+
+/* 自定义标题栏:空区域可拖拽,内部控件可点击 */
+.titlebar {
+  -webkit-app-region: drag;
+}
+
+.titlebar button,
+.titlebar input,
+.titlebar select,
+.titlebar a {
+  -webkit-app-region: no-drag;
+}

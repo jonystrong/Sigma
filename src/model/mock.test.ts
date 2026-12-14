@@ -95,4 +95,14 @@ describe('mockModelClient', () => {
 
     await expect(collect(client.stream(request))).rejects.toThrow(/script exhausted/)
   })
+
+  it('throws the scripted error when failWith is set', async () => {
+    const client = new MockModelClient([
+      { failWith: '400 模型不存在' },
+      { text: '恢复' },
+    ])
+
+    await expect(collect(client.stream(request))).rejects.toThrow(/模型不存在/)
+    await expect(collect(client.stream(request))).resolves.toHaveLength(3)
+  })
 })
