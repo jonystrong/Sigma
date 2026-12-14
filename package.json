@@ -20,9 +20,9 @@
     "desktop:dev": "electron-vite dev",
     "desktop:build": "electron-vite build",
     "desktop:pack": "electron-vite build && electron-builder --dir --publish never",
-    "dist": "electron-vite build && electron-builder --publish never",
-    "dist:win": "electron-vite build && electron-builder --win --x64 --publish never",
-    "dist:mac": "electron-vite build && electron-builder --mac --publish never",
+    "dist": "electron-vite build && node scripts/pack.mjs current",
+    "dist:win": "electron-vite build && node scripts/pack.mjs win",
+    "dist:mac": "electron-vite build && node scripts/pack.mjs mac",
     "ci": "pnpm run lint && pnpm run typecheck && pnpm run typecheck:desktop && pnpm run knip && pnpm run test"
   },
   "dependencies": {

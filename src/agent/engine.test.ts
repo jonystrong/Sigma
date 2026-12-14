@@ -768,7 +768,7 @@ describe('agentEngine model profiles', () => {
 })
 
 describe('agentEngine session removal', () => {
-  it('deletes a session file and resets when deleting the active one', async () => {
+  it('deletes a session file and resets in memory without creating an empty session file', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
     const engine = await createAgentEngine({
       cwd: dir,
@@ -777,6 +777,7 @@ describe('agentEngine session removal', () => {
       credentialsPath: join(dir, 'credentials.json'),
       modelClient: new MockModelClient([
         { text: '第一轮' },
+        { text: '第二轮' },
       ]),
       toolSpecs: [],
       deferredToolSpecs: [],
@@ -786,13 +787,74 @@ describe('agentEngine session removal', () => {
     const firstId = engine.snapshot().sessionId
 
     await engine.removeSession(firstId)
-    const sessions = await engine.listSessions()
-    expect(sessions.find(s => s.id === firstId)).toBeUndefined()
-    // 删除当前会话 → 自动重置为新会话
+    // 删除当前会话 → 内存里重置出一个新的活动会话
     expect(engine.snapshot().sessionId).not.toBe(firstId)
     expect(engine.snapshot().messageCount).toBe(0)
+    // 但磁盘上不得产生新的空会话文件:落盘会让侧栏立刻冒出空会话,
+    // 且它又是活动会话,再删又生成一个,表现为"新会话删不掉"
+    let sessions = await engine.listSessions()
+    expect(sessions.find(s => s.id === firstId)).toBeUndefined()
+    expect(sessions).toHaveLength(0)
 
+    // 对已删除的 id 再删一次:安全无副作用,也不产生新文件
     await expect(engine.removeSession(firstId)).resolves.toBeUndefined()
+    expect(await engine.listSessions()).toHaveLength(0)
+
+    // 新活动会话真正发出消息后才落盘、进入会话列表
+    await engine.sendMessage('第二问')
+    const secondId = engine.snapshot().sessionId
+    sessions = await engine.listSessions()
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]!.id).toBe(secondId)
+  })
+
+  it('does not resurrect a deleted session when its running turn finishes', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let entered = false
+    const slowTool = defineTool({
+      name: 'slow',
+      description: '挂起直到测试放行',
+      schema: z.object({}),
+      requiredPermission: 'workspaceWrite',
+      async execute() {
+        entered = true
+        await gate
+        return { output: 'done' }
+      },
+    })
+    const { engine } = await makeEngine(
+      [
+        { text: '开场' },
+        {
+          toolUse: { id: 's1', name: 'slow', input: {} },
+        },
+        { text: '恢复' },
+      ],
+      [slowTool],
+    )
+
+    // 第一回合正常完成,会话已落盘
+    await engine.sendMessage('开场')
+    const id = engine.snapshot().sessionId
+    expect(await engine.listSessions()).toHaveLength(1)
+
+    // 第二回合挂在工具上,删除正在运行的会话
+    const sending = engine.sendMessage('慢慢来')
+    await vi.waitFor(() => expect(entered).toBe(true))
+    await engine.removeSession(id)
+    // 删除只是 abort 回合;放行工具让回合收尾走 persistRunner
+    release()
+    await sending
+    // 留一个微任务间隙,确保回合 finally 中的写盘逻辑已执行
+    await new Promise(resolve => setTimeout(resolve, 0))
+
+    const sessions = await engine.listSessions()
+    // 被删会话没有复活;也不会冒出新的空会话文件
+    expect(sessions.find(s => s.id === id)).toBeUndefined()
+    expect(sessions).toHaveLength(0)
   })
 })
 

@@ -463,6 +463,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   }
 
   const persistRunner = async (runner: SessionRunner): Promise<void> => {
+    // 已删除的会话不再写盘:删除只是 abort 运行中回合,回合收尾仍会走到这里,
+    // 不拦截会把刚删掉的会话文件写回(表现为"删了又复活")
+    if (runners.get(runner.id) !== runner)
+      return
     try {
       await saveSession(runner.session, sessionsDir)
     }
@@ -846,12 +850,14 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
     async removeSession(id) {
       const removed = await removeSessionById(id, sessionsDir)
-      if (!removed) {
+      // 磁盘上没有文件 ≠ 删不掉:回合进行中的会话尚未落盘(persistRunner 在回合收尾才执行),
+      // 此刻内存里仍有 runner,必须照常走删除流程;否则回合结束后又会把文件写回来
+      const victim = runners.get(id)
+      if (!removed && !victim) {
         emit({ type: 'notice', text: `会话 ${id.slice(0, 8)} 不存在或已删除`, level: 'warn' })
         return
       }
       // 删除正在运行的会话:先中断并回收其 runner
-      const victim = runners.get(id)
       if (victim?.controller) {
         victim.controller.abort()
         victim.permissioner.cancelAll()
@@ -862,10 +868,13 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       await rm(changeLogFileOf(id), { force: true }).catch(() => {})
       const wasActive = id === activeId
       if (wasActive) {
+        // 重置一个内存态空会话作为新的活动会话,但不落盘:
+        // 落盘会让侧栏立刻冒出新的空会话,而它此刻又是活动会话,
+        // 再删又会再生成一个,表现为"新会话永远删不掉"。
+        // 空会话在用户真正发出消息后才随 sendMessage 落盘、进入列表。
         const runner = makeRunner(createSession(currentCwd))
         runners.set(runner.id, runner)
         activeId = runner.id
-        await persistRunner(runner)
         emitSessionChanged(runner)
         emitFocusChanged()
       }
