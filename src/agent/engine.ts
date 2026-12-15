@@ -1,7 +1,7 @@
 import type { CommandContext } from '../commands'
 import type { ModelProfile } from '../config/store'
 import type { TurnDeps } from '../core/loop'
-import type { FileChange, TurnSummary } from '../core/types'
+import type { AgentMessage, FileChange, TurnSummary } from '../core/types'
 import type { SigmaCredentials } from '../credentials/store'
 import type { AutoModeGrant } from '../governance/types'
 import type { ModelClient } from '../model/types'
@@ -23,10 +23,12 @@ import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { COMMANDS, findCommand, parseCommand } from '../commands'
 import { DEFAULT_MAX_INPUT_TOKENS, DEFAULT_MAX_MESSAGES, ModelSummarizer } from '../compaction'
+import { HeuristicSummarizer } from '../compaction/heuristic'
 import { DEFAULT_MODEL_CANDIDATES, loadConfig, saveConfig } from '../config/store'
 import { runTurn } from '../core/loop'
 import { UsageTracker } from '../core/usage'
 import { loadCredentials, saveCredentials as writeCredentialsFile } from '../credentials/store'
+import { atomicWriteFile } from '../fs/atomic'
 import { FileAuditSink } from '../governance/audit'
 import { createGate, isGrantActive } from '../governance/gate'
 import { connectMcpServer, parseMcpConfig } from '../mcp/client'
@@ -150,6 +152,42 @@ interface SessionRunner {
   controller: AbortController | null
   permissioner: EnginePermissionPrompter
   deps: TurnDeps
+}
+
+/**
+ * 确定工厂启动时的活动会话:优先恢复最近一次有内容的会话,
+ * 让对话历史与变更记录在重启后接续;没有可恢复的会话或恢复失败时新建。
+ */
+async function ensureInitialRunner(params: {
+  sessionsDir: string
+  currentCwd: string
+  openRunner: (id: string) => Promise<SessionRunner>
+  applyCwd: (dir: string) => Promise<void>
+  makeRunner: (session: Session) => SessionRunner
+  notify: (text: string) => void
+}): Promise<SessionRunner> {
+  const { sessionsDir, currentCwd, openRunner, applyCwd, makeRunner, notify } = params
+  try {
+    const sessions = await listSessions(sessionsDir)
+    const latest = sessions.find(s => s.messageCount > 0)
+    if (latest) {
+      const restored = await openRunner(latest.id)
+      // 会话归属目录与当前目录不同时切回去,与侧栏点击该会话的行为一致
+      if (restored.session.cwd && resolve(restored.session.cwd) !== currentCwd) {
+        try {
+          await applyCwd(restored.session.cwd)
+        }
+        catch {
+          notify(`会话目录不可用:${restored.session.cwd},仍按当前目录继续`)
+        }
+      }
+      return restored
+    }
+  }
+  catch {
+    // 恢复失败(文件缺失/损坏):落到下方新建会话
+  }
+  return makeRunner(createSession(currentCwd))
 }
 
 /**
@@ -278,6 +316,38 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     if (records.length > MAX_FILE_CHANGES_PER_SESSION)
       records.length = MAX_FILE_CHANGES_PER_SESSION
     await writeChangeLog(sessionId, records)
+  }
+
+  /**
+   * 会话撤回时回滚该会话留下的全部文件修改:
+   * 新建的文件直接删除;修改/删除的文件按记录的 before 写回原始内容。
+   * 变更记录随会话一并清除(排在写入链尾部,避免尚未落盘的记录把文件写回来)。
+   */
+  async function rollbackSessionChanges(sessionId: string): Promise<{ reverted: number, failures: string[] }> {
+    const records = await queueChangeLog(() => loadChangeLog(sessionId))
+    let reverted = 0
+    const failures: string[] = []
+    for (const record of records) {
+      try {
+        if (record.status === 'created') {
+          await rm(record.path, { force: true })
+        }
+        else {
+          await atomicWriteFile(record.path, record.before)
+        }
+        reverted++
+      }
+      catch (err) {
+        failures.push(`${record.path}: ${err instanceof Error
+          ? err.message
+          : String(err)}`)
+      }
+    }
+    await queueChangeLog(async () => {
+      changeLogs.delete(sessionId)
+      await rm(changeLogFileOf(sessionId), { force: true }).catch(() => {})
+    })
+    return { reverted, failures }
   }
 
   const getActiveProfile = (): ModelProfile | undefined =>
@@ -589,6 +659,43 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     return runner
   }
 
+  /**
+   * 签出分支时压缩切点之前的会话记忆:
+   * 先归档原文(失败即中止,不销毁记忆),再压成摘要;模型摘要失败时降级为启发式摘要。
+   */
+  async function compressForkPrefix(params: {
+    forkId: string
+    sourceId: string
+    turnIndex: number
+    prior: AgentMessage[]
+    runner: SessionRunner
+  }): Promise<string> {
+    const { forkId, sourceId, turnIndex, prior, runner } = params
+    const segment = await memory.archive({
+      sessionId: forkId,
+      messages: prior,
+      from: 0,
+      to: prior.length,
+    })
+    let summary: string
+    try {
+      const summarizer = runner.deps.autoCompact?.summarizer ?? new HeuristicSummarizer()
+      summary = await summarizer.summarize(prior, segment)
+    }
+    catch {
+      summary = await new HeuristicSummarizer().summarize(prior, segment)
+    }
+    void memory.saveSummary(segment, summary).catch(() => {})
+    return [
+      `本会话签出自原会话 ${sourceId.slice(0, 8)} 的第 ${turnIndex} 轮;此前 ${prior.length} 条消息已被压缩归档(归档指针 \`${segment.id}\`,消息 [${segment.from}, ${segment.to}) 原文完整保存)。`,
+      '需要细节时用 memory_search 检索、memory_read 按指针取回原文;不要凭印象补全。',
+      '',
+      '此前对话摘要:',
+      '',
+      summary,
+    ].join('\n')
+  }
+
   const engine: AgentEngine = {
     cwd: currentCwd,
     snapshot(sessionId?: string): EngineSnapshot {
@@ -889,28 +996,66 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     async rewindToTurn(index) {
       const runner = runnerOf()
       ensureIdle(runner)
-      const turn = findTurn(computeTurns(runner.session.messages), index)
-      runner.session.messages.splice(turn.startIndex)
-      // 回滚到开头等同清空:标题一并作废,下一条消息重新生成
-      if (turn.startIndex === 0)
-        delete runner.session.title
-      rebuildTracker(runner)
-      await persistRunner(runner)
-      emitSessionChanged(runner)
-      emit({ type: 'notice', text: `已撤回第 ${index} 轮及之后的对话(文件改动不回滚)`, level: 'info' })
+      // 校验轮次存在,避免陈旧 UI 触发误撤回;撤回语义是整个会话
+      findTurn(computeTurns(runner.session.messages), index)
+      const id = runner.id
+      const { reverted, failures } = await rollbackSessionChanges(id)
+      // 删除本次会话:会话文件、内存 runner 与变更记录一并移除,活动会话重置为未落盘的新会话
+      runners.delete(id)
+      runner.permissioner.cancelAll()
+      await removeSessionById(id, sessionsDir)
+      const freshRunner = makeRunner(createSession(currentCwd))
+      runners.set(freshRunner.id, freshRunner)
+      activeId = freshRunner.id
+      emitSessionChanged(freshRunner)
+      emitFocusChanged()
+      emitRunningSessions()
+      if (failures.length > 0) {
+        emit({
+          type: 'notice',
+          text: `已删除会话 ${id.slice(0, 8)},但以下文件回滚失败: ${failures.join('; ')}`,
+          level: 'warn',
+        })
+      }
+      else {
+        emit({ type: 'notice', text: `已撤回会话 ${id.slice(0, 8)}:回滚 ${reverted} 个文件的修改并删除会话`, level: 'info' })
+      }
     },
     async forkFromTurn(index) {
       const runner = runnerOf()
       ensureIdle(runner)
       const turn = findTurn(computeTurns(runner.session.messages), index)
-      const fork = createSession(currentCwd)
-      fork.messages = structuredClone(runner.session.messages.slice(0, turn.endIndex + 1))
-      // 中断留下的无回复用户消息不算完整轮次,分叉前裁掉,避免下回合出现连续 user 消息
-      while (fork.messages.length > 0) {
-        const last = fork.messages.at(-1)!
+      const sourceId = runner.id
+      const prior = runner.session.messages.slice(0, turn.startIndex)
+      const kept = structuredClone(runner.session.messages.slice(turn.startIndex))
+      // 中断留下的无回复用户消息不算完整轮次,签出前裁掉,避免下回合出现连续 user 消息
+      while (kept.length > 0) {
+        const last = kept.at(-1)!
         if (last.role !== 'user' || last.content.some(b => b.type === 'tool_result'))
           break
-        fork.messages.pop()
+        kept.pop()
+      }
+      const fork = createSession(currentCwd)
+      if (prior.length > 0) {
+        const summary = await compressForkPrefix({
+          forkId: fork.id,
+          sourceId,
+          turnIndex: turn.index,
+          prior,
+          runner,
+        })
+        fork.messages = [
+          {
+            role: 'system',
+            content: [
+              { type: 'text', text: summary },
+            ],
+          },
+          ...kept,
+        ]
+      }
+      else {
+        fork.messages = kept
       }
       fork.title = compressTitle(turn.userText)
       await saveSession(fork, sessionsDir)
@@ -920,7 +1065,12 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       rebuildTracker(forkRunner)
       emitSessionChanged(forkRunner)
       emitFocusChanged()
-      emit({ type: 'notice', text: `已从第 ${index} 轮创建分支会话 ${fork.id.slice(0, 8)}(对话内容与上下文记忆已保留)`, level: 'info' })
+      emitRunningSessions()
+      emit({
+        type: 'notice',
+        text: `已从第 ${index} 轮签出分支会话 ${fork.id.slice(0, 8)}(保留本轮及之后对话,此前 ${prior.length} 条消息已压缩归档)`,
+        level: 'info',
+      })
     },
     searchSessions: query => searchSessions(query, sessionsDir),
     listFileChanges: (sessionId?) =>
@@ -1153,10 +1303,18 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
   }
 
-  // 工厂启动即创建首个 runner,保证 onEvent 前的所有接口都有当前会话可用
-  const initialRunner = makeRunner(createSession(currentCwd))
-  runners.set(initialRunner.id, initialRunner)
-  activeId = initialRunner.id
+  // 启动时优先恢复最近一次有内容的会话:对话历史与变更记录都挂在会话名下,
+  // 每次启动都新建会话会让用户看到空的变更面板,误以为记录丢失
+  const initial = await ensureInitialRunner({
+    sessionsDir,
+    currentCwd,
+    openRunner,
+    applyCwd,
+    makeRunner,
+    notify: text => emit({ type: 'notice', text, level: 'warn' }),
+  })
+  runners.set(initial.id, initial)
+  activeId = initial.id
 
   return engine
 }

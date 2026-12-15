@@ -11,6 +11,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { MockModelClient } from '../model/mock'
 import { defineTool } from '../tools/registry'
+import { writeFileTool } from '../tools/write-file'
 import { createAgentEngine } from './engine'
 
 function fakeTool(name: string, requiredPermission: ToolSpec['requiredPermission'], output: string): ToolSpec {
@@ -937,37 +938,64 @@ describe('agentEngine session title', () => {
 })
 
 describe('agentEngine rewind and fork', () => {
-  it('rewinds to a turn, dropping it and everything after, and persists the truncation', async () => {
-    const { engine, dir } = await makeEngine([
-      { text: '第一答' },
-      { text: '第二答' },
-    ])
-    await engine.sendMessage('第一问')
-    await engine.sendMessage('第二问')
-    expect(engine.snapshot().messageCount).toBe(4)
-    expect(engine.listTurns().map(t => t.index)).toEqual([1, 2])
+  it('rewinds the whole session: rolls back every file change and deletes the session', async () => {
+    const { engine, events, dir } = await makeEngine(
+      [
+        {
+          toolUses: [
+            {
+              id: 'w1',
+              name: 'write_file',
+              input: { path: 'created.txt', content: 'hello' },
+            },
+            {
+              id: 'w2',
+              name: 'write_file',
+              input: { path: 'existing.txt', content: 'changed-1' },
+            },
+          ],
+        },
+        { text: '第一答' },
+        {
+          toolUse: {
+            id: 'w3',
+            name: 'write_file',
+            input: { path: 'existing.txt', content: 'changed-2' },
+          },
+        },
+        { text: '第二答' },
+      ],
+      [writeFileTool],
+    )
+    await writeFile(join(dir, 'existing.txt'), 'original', 'utf8')
+    await engine.sendMessage('写文件')
+    await engine.sendMessage('再改一次')
+    expect(await engine.listFileChanges()).toHaveLength(2)
+    const oldId = engine.snapshot().sessionId
+    expect(await readFile(join(dir, 'created.txt'), 'utf8')).toBe('hello')
+    expect(await readFile(join(dir, 'existing.txt'), 'utf8')).toBe('changed-2')
 
     await engine.rewindToTurn(2)
 
-    expect(engine.snapshot().messageCount).toBe(2)
-    expect(engine.listTurns().map(t => t.index)).toEqual([1])
-    expect(engine.history()[0]?.content[0]).toMatchObject({ type: 'text', text: '第一问' })
-    const sessionFile = await readFile(join(dir, `${engine.snapshot().sessionId}.json`), 'utf8')
-    expect(sessionFile).not.toContain('第二问')
-  })
-
-  it('rewinding past the first turn empties the session and resets the title', async () => {
-    const { engine } = await makeEngine([
-      { text: 'ok' },
-    ])
-    await engine.sendMessage('第一问')
-    expect(engine.snapshot().title).toBeTruthy()
-
-    await engine.rewindToTurn(1)
-
-    expect(engine.snapshot().messageCount).toBe(0)
-    expect(engine.snapshot().title).toBeUndefined()
+    const snap = engine.snapshot()
+    expect(snap.sessionId).not.toBe(oldId)
+    expect(snap.messageCount).toBe(0)
+    expect(snap.title).toBeUndefined()
     expect(engine.listTurns()).toEqual([])
+    // 新建文件删除、修改文件恢复到会话开始前的内容
+    expect(await readFile(join(dir, 'created.txt'), 'utf8').catch(() => null)).toBeNull()
+    expect(await readFile(join(dir, 'existing.txt'), 'utf8')).toBe('original')
+    // 本次会话及其变更记录一并删除
+    expect(await readFile(join(dir, `${oldId}.json`), 'utf8').catch(() => null)).toBeNull()
+    expect(await readFile(join(dir, '..', 'changes', `${oldId}.json`), 'utf8').catch(() => null)).toBeNull()
+    expect((await engine.listSessions()).some(s => s.id === oldId)).toBe(false)
+    expect(await engine.listFileChanges()).toEqual([])
+    const changed = events.filter(e => e.type === 'session-changed').at(-1)
+    expect(changed && changed.type === 'session-changed' && changed.sessionId).toBe(snap.sessionId)
+    const focused = events.filter(e => e.type === 'focus-changed').at(-1)
+    expect(focused && focused.type === 'focus-changed' && focused.sessionId).toBe(snap.sessionId)
+    const notice = events.filter(e => e.type === 'notice').at(-1)
+    expect(notice && notice.type === 'notice' && notice.text).toContain('回滚 2 个文件')
   })
 
   it('rejects out-of-range rewind indices', async () => {
@@ -976,8 +1004,75 @@ describe('agentEngine rewind and fork', () => {
     await expect(engine.rewindToTurn(2)).rejects.toThrow('找不到第 2 轮对话')
   })
 
-  it('forks from a turn into a new session keeping the prefix and switches over', async () => {
+  it('forks from a turn: keeps that turn onward, compresses the prefix into a summary and switches over', async () => {
     const { engine, events, dir } = await makeEngine([
+      { text: '第一答' },
+      { text: '第二答' },
+      { text: '第三答' },
+    ])
+    await engine.sendMessage('第一问')
+    await engine.sendMessage('第二问')
+    await engine.sendMessage('第三问')
+    const oldId = engine.snapshot().sessionId
+
+    await engine.forkFromTurn(2)
+
+    const snap = engine.snapshot()
+    expect(snap.sessionId).not.toBe(oldId)
+    // 摘要 system 消息 + 第 2 轮 2 条 + 第 3 轮 2 条
+    expect(snap.messageCount).toBe(5)
+    expect(snap.title).toContain('第二问')
+    const history = engine.history()
+    expect(history[0]?.role).toBe('system')
+    const summary = history[0]?.content[0]
+    const summaryText = summary?.type === 'text'
+      ? summary.text
+      : ''
+    expect(summaryText).toContain('此前对话摘要')
+    expect(summaryText).toContain(`${snap.sessionId}#0001`)
+    // 只保留当前轮(第 2 轮)及之后的对话,之前的原文被截断
+    expect(history[1]).toMatchObject({
+      role: 'user',
+      content: [
+        { type: 'text', text: '第二问' },
+      ],
+    })
+    expect(history[2]).toMatchObject({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '第二答' },
+      ],
+    })
+    expect(history[3]).toMatchObject({
+      role: 'user',
+      content: [
+        { type: 'text', text: '第三问' },
+      ],
+    })
+    expect(history[4]).toMatchObject({
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '第三答' },
+      ],
+    })
+    const keptRaw = history.slice(1).map(message => JSON.stringify(message)).join('\n')
+    expect(keptRaw).not.toContain('第一问')
+    expect(keptRaw).not.toContain('第一答')
+    // 之前的原文完整归档在记忆库中,可通过指针回查
+    const archived = await readFile(join(dir, '..', 'memory', snap.sessionId, '0001-full.json'), 'utf8')
+    expect(archived).toContain('第一问')
+    expect(archived).toContain('第一答')
+    // 原会话不受影响
+    const oldFile = await readFile(join(dir, `${oldId}.json`), 'utf8')
+    expect(oldFile).toContain('第三问')
+    const changed = events.filter(e => e.type === 'session-changed').at(-1)
+    expect(changed && changed.type === 'session-changed' && changed.sessionId).toBe(snap.sessionId)
+    const focused = events.filter(e => e.type === 'focus-changed').at(-1)
+    expect(focused && focused.type === 'focus-changed' && focused.sessionId).toBe(snap.sessionId)
+  })
+
+  it('forking at the first turn has no prefix to compress and keeps all messages', async () => {
+    const { engine, dir } = await makeEngine([
       { text: '第一答' },
       { text: '第二答' },
     ])
@@ -989,15 +1084,10 @@ describe('agentEngine rewind and fork', () => {
 
     const snap = engine.snapshot()
     expect(snap.sessionId).not.toBe(oldId)
-    expect(snap.messageCount).toBe(2)
+    expect(snap.messageCount).toBe(4)
+    expect(engine.history()[0]?.role).toBe('user')
     expect(snap.title).toContain('第一问')
-    const forkedFile = await readFile(join(dir, `${snap.sessionId}.json`), 'utf8')
-    expect(forkedFile).not.toContain('第二问')
-    // 原会话文件不受影响
-    const oldFile = await readFile(join(dir, `${oldId}.json`), 'utf8')
-    expect(oldFile).toContain('第二问')
-    const changed = events.filter(e => e.type === 'session-changed').at(-1)
-    expect(changed && changed.type === 'session-changed' && changed.sessionId).toBe(snap.sessionId)
+    expect(await readFile(join(dir, '..', 'memory', snap.sessionId, '0001-full.json'), 'utf8').catch(() => null)).toBeNull()
   })
 
   it('fork trims a dangling user message left by an interrupted turn', async () => {
@@ -1013,9 +1103,69 @@ describe('agentEngine rewind and fork', () => {
       ],
     })
 
-    await engine.forkFromTurn(2)
+    await engine.forkFromTurn(1)
 
     expect(engine.snapshot().messageCount).toBe(2)
     expect(engine.history().at(-1)?.content[0]).toMatchObject({ text: '第一答' })
+  })
+
+  it('restart restores the latest session with content, keeping its change records', async () => {
+    const writer = defineTool({
+      name: 'writer',
+      description: 'fake writer with change meta',
+      schema: z.object({
+        path: z.string(),
+      }),
+      requiredPermission: 'workspaceWrite',
+      async execute(input) {
+        return {
+          output: 'ok',
+          meta: {
+            change: {
+              path: input.path,
+              before: 'old\n',
+              after: 'new\n',
+              status: 'modified',
+            },
+          },
+        }
+      },
+    })
+    const { engine, dir } = await makeEngine(
+      [
+        {
+          toolUse: {
+            id: 't1',
+            name: 'writer',
+            input: { path: 'a.txt' },
+          },
+        },
+        { text: 'done' },
+      ],
+      [writer],
+    )
+
+    await engine.sendMessage('写文件')
+    // 排空变更写入链,确保记录已落盘
+    expect(await engine.listFileChanges()).toHaveLength(1)
+    const firstId = engine.snapshot().sessionId
+
+    // 模拟重启:同一数据目录新建引擎,应恢复最近有内容的会话并接上变更记录
+    const reopened = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath: join(dir, 'config.json'),
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([
+        { text: '继续' },
+      ]),
+      toolSpecs: [writer],
+      deferredToolSpecs: [],
+    })
+    expect(reopened.snapshot().sessionId).toBe(firstId)
+    const records = await reopened.listFileChanges()
+    expect(records).toHaveLength(1)
+    expect(records[0]?.path).toBe('a.txt')
+    expect(records[0]?.sessionId).toBe(firstId)
   })
 })

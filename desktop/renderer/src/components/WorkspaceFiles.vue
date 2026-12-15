@@ -2,6 +2,7 @@
 import type { WorkspaceEntry, WorkspaceTree } from '../sigma'
 import { computed, onMounted, ref } from 'vue'
 import { Tree } from 'vue3-file-tree'
+import { fileIconUrl } from '../file-icons'
 import { sigma } from '../sigma'
 import { formatBytes } from '../toolbar-utils'
 
@@ -138,7 +139,14 @@ defineExpose({ reload: load })
         <template #file="{ file }">
           <span class="node-label" :title="file.path">
             <span class="caret placeholder" />
-            <svg class="node-icon file" viewBox="0 0 20 20" aria-hidden="true">
+            <img
+              v-if="fileIconUrl(file.name)"
+              class="node-icon-img"
+              :src="fileIconUrl(file.name)"
+              alt=""
+              aria-hidden="true"
+            >
+            <svg v-else class="node-icon file" viewBox="0 0 20 20" aria-hidden="true">
               <path d="M5 2.75h6l4 4v10.5H5V2.75Z" />
               <path d="M11 2.75v4h4" />
             </svg>
@@ -265,6 +273,13 @@ defineExpose({ reload: load })
   stroke: currentColor;
   stroke-width: 1.2;
   stroke-linejoin: round;
+}
+
+.node-icon-img {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  object-fit: contain;
 }
 
 .name {

@@ -140,9 +140,9 @@ export interface AgentEngine {
   history: (sessionId?: string) => AgentMessage[]
   /** 指定会话(默认当前)的轮次列表(锚点大纲/撤回/分支的依据) */
   listTurns: (sessionId?: string) => EngineTurn[]
-  /** 会话回滚:删除第 index 轮及其后的全部消息,上下文同步回退 */
+  /** 会话撤回:回滚当前会话的全部文件修改并删除该会话(轮次用于校验操作目标) */
   rewindToTurn: (index: number) => Promise<void>
-  /** 从第 index 轮分叉:新建会话保留到该轮为止的全部消息(记忆),并切换过去 */
+  /** 从第 index 轮签出分支:仅保留该轮及之后的对话,之前的消息归档压缩为摘要并截断 */
   forkFromTurn: (index: number) => Promise<void>
   /** 跨会话全文检索(不区分大小写) */
   searchSessions: (query: string) => Promise<SessionSearchHit[]>

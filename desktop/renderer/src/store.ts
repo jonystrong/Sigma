@@ -654,6 +654,15 @@ function discardStreaming(view: SessionView = state): void {
   view.activeTool = null
 }
 
+/** 消息角色映射到日志条目类型:system 压缩摘要以 info 呈现 */
+function entryKindOfRole(role: AgentMessage['role']): 'user' | 'assistant' | 'info' {
+  if (role === 'user')
+    return 'user'
+  if (role === 'system')
+    return 'info'
+  return 'assistant'
+}
+
 /** 把会话消息还原成日志条目:切换/恢复会话后日志区不再是空白;条目带所属轮次 */
 function historyToEntries(messages: AgentMessage[], turns: EngineTurn[]): ChatEntry[] {
   const turnOfMessage = new Map<number, number>()
@@ -675,9 +684,7 @@ function historyToEntries(messages: AgentMessage[], turns: EngineTurn[]): ChatEn
       switch (block.type) {
         case 'text':
           entries.push(withTurn({
-            kind: message.role === 'user'
-              ? 'user'
-              : 'assistant',
+            kind: entryKindOfRole(message.role),
             text: block.text,
           }))
           break
@@ -1339,8 +1346,9 @@ export async function resumeSession(id: string): Promise<void> {
   }
 }
 
-/** 撤回(会话回滚):删除该轮及之后的全部消息,模型上下文同步回退;文件改动不回滚 */
+/** 会话撤回:引擎回滚本次会话的全部文件修改并删除会话,当前会话随后重置为新会话 */
 export async function rewindTurn(index: number): Promise<void> {
+  const removedId = currentSessionId()
   try {
     await sigma().rewindToTurn(index)
   }
@@ -1350,13 +1358,21 @@ export async function rewindTurn(index: number): Promise<void> {
       : String(error))
     return
   }
-  // 同会话的 session-changed 只刷快照不重载日志,这里显式重载
-  await loadHistory()
+  // 会话已删除:清理它的视图与变更缓存,避免旧 diff/旧日志残留或切回已删会话
+  sessionViews.delete(removedId)
+  fileChangeCache.delete(removedId)
+  for (const key of [
+    ...fileChangeToolIds.keys(),
+  ]) {
+    if (key.startsWith(`${removedId}:`))
+      fileChangeToolIds.delete(key)
+  }
   await refreshSessions()
-  void refreshSnapshot()
+  await refreshSnapshot()
+  // focus-changed 事件负责切换到重置后的新会话并装载历史;若事件晚于这里到达也无妨
 }
 
-/** 从某轮分叉:引擎新建会话保留到该轮为止的内容与记忆并切换过去 */
+/** 从某轮签出分支:引擎仅保留该轮及之后对话,之前记忆压缩为摘要并截断,随后切换过去 */
 export async function forkFromTurn(index: number): Promise<void> {
   try {
     await sigma().forkFromTurn(index)
@@ -1367,9 +1383,9 @@ export async function forkFromTurn(index: number): Promise<void> {
       : String(error))
     return
   }
-  // 引擎切换会话发 session-changed(不同 id)自动重载日志,这里补齐侧栏列表
+  // 引擎切换会话发 session-changed + focus-changed(不同 id)自动重载日志,这里补齐侧栏列表
   await refreshSessions()
-  void refreshSnapshot()
+  await refreshSnapshot()
 }
 
 /** 会话删除按钮进入待确认状态 */

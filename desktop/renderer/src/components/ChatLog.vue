@@ -25,6 +25,12 @@ const FRAMES = [
 const logWrapEl = ref<HTMLElement | null>(null)
 const logEl = ref<HTMLElement | null>(null)
 const frame = ref(0)
+/** 待确认撤回的轮次序号 */
+const pendingRewind = ref<number | null>(null)
+/** 待确认签出分支的轮次序号 */
+const pendingFork = ref<number | null>(null)
+/** 弹窗确认操作进行中:防重复点击 */
+const dialogBusy = ref(false)
 let timer: ReturnType<typeof setInterval> | null = null
 let flashTimer: ReturnType<typeof setTimeout> | null = null
 let hoverTimer: ReturnType<typeof setTimeout> | null = null
@@ -63,8 +69,16 @@ watch(() => state.busy, (busy) => {
   }
 })
 
+function onDialogKeydown(e: KeyboardEvent): void {
+  if (e.key === 'Escape' && !dialogBusy.value) {
+    pendingRewind.value = null
+    pendingFork.value = null
+  }
+}
+
 onMounted(() => {
   logEl.value?.addEventListener('scroll', onLogScroll, { passive: true })
+  window.addEventListener('keydown', onDialogKeydown)
   updateActiveTurn()
 })
 
@@ -76,6 +90,7 @@ onUnmounted(() => {
   if (flashTimer != null)
     clearTimeout(flashTimer)
   logEl.value?.removeEventListener('scroll', onLogScroll)
+  window.removeEventListener('keydown', onDialogKeydown)
 })
 
 const spinnerText = computed(() => {
@@ -92,10 +107,41 @@ const liveVisible = computed(() =>
 /** 搜索时渲染过滤后的条目,否则渲染全量 */
 const visibleEntries = computed(() => searchMatches.value ?? state.entries)
 
+/** 组内一段连续同类条目:过程段折叠,结论段保持可见 */
+interface EntrySegment {
+  detail: boolean
+  entries: ChatEntry[]
+}
+
 /** 按轮次把条目聚成组:无轮次归属的条目(通知/汇总/错误)跟随前一组保持时序 */
 interface TurnGroup {
   turn: number | null
   entries: ChatEntry[]
+  segments: EntrySegment[]
+}
+
+/** 过程类条目(思考/工具调用/工具结果):连续成段后折叠 */
+function isDetailEntry(e: ChatEntry): boolean {
+  return e.kind === 'thinking' || e.kind === 'tool' || e.kind === 'toolResult'
+}
+
+/** 把组内连续同类条目切成段:过程段折叠,结论段保持可见 */
+function segmentEntries(entries: ChatEntry[]): EntrySegment[] {
+  const segments: EntrySegment[] = []
+  for (const e of entries) {
+    const detail = isDetailEntry(e)
+    const last = segments.at(-1)
+    if (last && last.detail === detail) {
+      last.entries.push(e)
+    }
+    else {
+      segments.push({
+        detail,
+        entries: [e],
+      })
+    }
+  }
+  return segments
 }
 
 const entryGroups = computed<TurnGroup[]>(() => {
@@ -112,11 +158,45 @@ const entryGroups = computed<TurnGroup[]>(() => {
       groups.push({
         turn,
         entries: [e],
+        segments: [],
       })
     }
   }
+  for (const g of groups)
+    g.segments = segmentEntries(g.entries)
   return groups
 })
+
+/** 已展开的过程段 key(`组索引:段索引`),缺席即折叠 */
+const expandedRuns = ref<Set<string>>(new Set())
+
+function isRunOpen(gi: number, si: number): boolean {
+  return expandedRuns.value.has(`${gi}:${si}`)
+}
+
+function toggleRun(gi: number, si: number): void {
+  const key = `${gi}:${si}`
+  const next = new Set(expandedRuns.value)
+  if (next.has(key))
+    next.delete(key)
+  else
+    next.add(key)
+  expandedRuns.value = next
+}
+
+/** 折叠条概要:几段思考、几次工具调用 */
+function runSummary(entries: ChatEntry[]): string {
+  const thinks = entries.filter(e => e.kind === 'thinking').length
+  const tools = entries.filter(e => isTool(e)).length
+  const parts: string[] = []
+  if (thinks > 0)
+    parts.push(`思考 ×${thinks}`)
+  if (tools > 0)
+    parts.push(`工具 ×${tools}`)
+  return parts.length > 0
+    ? parts.join(' · ')
+    : '过程记录'
+}
 
 /* ── 锚点栏:对话列最右侧居中的短横杠列,悬浮显示详情,点击直达该轮 ─ */
 
@@ -251,25 +331,60 @@ function clampPreview(): void {
   hoverLeft.value = Math.max(8, left)
 }
 
-/* ── 每轮操作:撤回(二次确认)/ 分支 ───────────────────── */
+/* ── 每轮操作:撤回 / 分支(图标按钮 + 确认弹窗) ─────────── */
 
-/** 处于二次确认待执行状态的轮次序号 */
-const armedRewind = ref<number | null>(null)
-
-async function doRewind(turn: number): Promise<void> {
-  armedRewind.value = null
-  await rewindTurn(turn)
+function askRewind(turn: number): void {
+  pendingFork.value = null
+  pendingRewind.value = turn
 }
 
-async function doFork(turn: number): Promise<void> {
-  await forkFromTurn(turn)
+function askFork(turn: number): void {
+  pendingRewind.value = null
+  pendingFork.value = turn
 }
 
-// 会话切换(含分支/撤回)后,待确认与悬浮预览状态一并作废,并恢复跟随到底部
+function closeDialogs(): void {
+  if (dialogBusy.value)
+    return
+  pendingRewind.value = null
+  pendingFork.value = null
+}
+
+async function confirmRewind(): Promise<void> {
+  const turn = pendingRewind.value
+  if (turn == null || dialogBusy.value)
+    return
+  dialogBusy.value = true
+  pendingRewind.value = null
+  try {
+    await rewindTurn(turn)
+  }
+  finally {
+    dialogBusy.value = false
+  }
+}
+
+async function confirmFork(): Promise<void> {
+  const turn = pendingFork.value
+  if (turn == null || dialogBusy.value)
+    return
+  dialogBusy.value = true
+  pendingFork.value = null
+  try {
+    await forkFromTurn(turn)
+  }
+  finally {
+    dialogBusy.value = false
+  }
+}
+
+// 会话切换(含分支/撤回)后,弹窗、悬浮预览与过程段展开状态一并作废,并恢复跟随到底部
 watch(() => state.snapshot?.sessionId, () => {
-  armedRewind.value = null
+  pendingRewind.value = null
+  pendingFork.value = null
   hoverTurn.value = null
   activeTurn.value = null
+  expandedRuns.value = new Set()
   followBottom.value = true
   void nextTick(scrollToBottom)
 })
@@ -346,54 +461,95 @@ function basenameOf(path: string): string {
               </button>
               <span v-if="!state.busy" class="turn-actions">
                 <button
-                  class="ta-btn"
-                  :class="{ confirm: armedRewind === g.turn }"
-                  title="撤回本轮及之后的对话(会话回滚,需二次确认)"
-                  @click="armedRewind === g.turn ? doRewind(g.turn!) : (armedRewind = g.turn!)"
+                  class="ta-icon danger"
+                  title="撤回本次会话(回滚所有文件修改并删除会话)"
+                  aria-label="撤回本次会话"
+                  @click="askRewind(g.turn!)"
                 >
-                  {{ armedRewind === g.turn ? '确认撤回?' : '↺ 撤回' }}
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <path d="M3.2 5.2h6.2a3.6 3.6 0 0 1 0 7.2H6.2" />
+                    <path d="M5.8 2.6 3.2 5.2l2.6 2.6" />
+                  </svg>
                 </button>
-                <button class="ta-btn" title="以本轮为起点新建分支会话(保留内容与记忆)" @click="doFork(g.turn!)">
-                  ⑂ 分支
+                <button
+                  class="ta-icon"
+                  title="从本轮签出新会话分支(保留本轮及之后,压缩之前记忆)"
+                  aria-label="签出会话分支"
+                  @click="askFork(g.turn!)"
+                >
+                  <svg viewBox="0 0 16 16" aria-hidden="true">
+                    <circle cx="3.6" cy="3.6" r="1.6" />
+                    <circle cx="3.6" cy="12.4" r="1.6" />
+                    <circle cx="11.8" cy="5.4" r="1.6" />
+                    <path d="M3.6 5.2v5.6" />
+                    <path d="M11.8 7v1a2.8 2.8 0 0 1-2.8 2.8H3.6" />
+                  </svg>
                 </button>
               </span>
             </div>
-            <template v-for="(e, ei) in g.entries" :key="ei">
-              <div v-if="e.kind === 'user'" class="entry user">
-                <span class="prefix">❯ </span><span class="pre">{{ e.text }}</span>
-              </div>
-              <div v-else-if="e.kind === 'assistant'" class="entry assistant">
-                <MarkdownBlock :text="e.text" />
-              </div>
-              <div v-else-if="e.kind === 'thinking'" class="entry thinking pre">
-                <span class="prefix">… </span>{{ e.text }}
-              </div>
-              <div v-else-if="isTool(e)" class="entry tool">
-                <span class="tool-name">· {{ e.name }}</span>
-                <span v-if="e.inputPreview" class="tool-input"> {{ e.inputPreview }}</span>
-              </div>
-              <div v-else-if="e.kind === 'toolResult'" class="entry tool-result" :class="e.ok ? 'ok' : 'fail'">
-                {{ e.ok ? '  ✓' : '  ✗' }} {{ e.name }} · {{ e.duration }}<span v-if="e.preview"> · {{ e.preview }}</span>
-                <button
-                  v-if="changeOf(e.changeId)"
-                  class="change-badge"
-                  :title="`查看 ${changeOf(e.changeId)!.path} 的逐行 diff`"
-                  @click="showChange(e.changeId!)"
+            <template v-for="(seg, si) in g.segments" :key="si">
+              <!-- 过程详情折叠条:默认折叠,点击展开该段思考/工具记录 -->
+              <button
+                v-if="seg.detail"
+                class="detail-toggle"
+                :aria-expanded="isRunOpen(gi, si)"
+                @click="toggleRun(gi, si)"
+              >
+                <svg
+                  class="detail-arrow"
+                  :class="{ open: isRunOpen(gi, si) }"
+                  viewBox="0 0 24 24"
+                  width="12"
+                  height="12"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
                 >
-                  {{ changeOf(e.changeId)!.status === 'created' ? '新建' : '已修改' }}
-                  {{ basenameOf(changeOf(e.changeId)!.path) }}
-                  <span class="change-add">+{{ diffStats(changeOf(e.changeId)!).added }}</span>
-                  <span class="change-del">-{{ diffStats(changeOf(e.changeId)!).removed }}</span>
-                </button>
-              </div>
-              <div v-else-if="e.kind === 'summary'" class="entry summary">
-                ── {{ e.text }} ──
-              </div>
-              <div v-else-if="e.kind === 'error'" class="entry error">
-                [错误] {{ e.text }}
-              </div>
-              <div v-else class="entry info pre">
-                {{ e.text }}
+                  <path d="m9 18 6-6-6-6" />
+                </svg> 过程详情 · {{ runSummary(seg.entries) }}
+              </button>
+              <div v-if="!seg.detail || isRunOpen(gi, si)" class="detail-body" :class="{ nested: seg.detail }">
+                <template v-for="(e, ei) in seg.entries" :key="ei">
+                  <div v-if="e.kind === 'user'" class="entry user">
+                    <span class="prefix">❯ </span><span class="pre">{{ e.text }}</span>
+                  </div>
+                  <div v-else-if="e.kind === 'assistant'" class="entry assistant">
+                    <MarkdownBlock :text="e.text" />
+                  </div>
+                  <div v-else-if="e.kind === 'thinking'" class="entry thinking pre">
+                    <span class="prefix">… </span>{{ e.text }}
+                  </div>
+                  <div v-else-if="isTool(e)" class="entry tool">
+                    <span class="tool-name">· {{ e.name }}</span>
+                    <span v-if="e.inputPreview" class="tool-input"> {{ e.inputPreview }}</span>
+                  </div>
+                  <div v-else-if="e.kind === 'toolResult'" class="entry tool-result" :class="e.ok ? 'ok' : 'fail'">
+                    {{ e.ok ? '  ✓' : '  ✗' }} {{ e.name }} · {{ e.duration }}<span v-if="e.preview"> · {{ e.preview }}</span>
+                    <button
+                      v-if="changeOf(e.changeId)"
+                      class="change-badge"
+                      :title="`查看 ${changeOf(e.changeId)!.path} 的逐行 diff`"
+                      @click="showChange(e.changeId!)"
+                    >
+                      {{ changeOf(e.changeId)!.status === 'created' ? '新建' : '已修改' }}
+                      {{ basenameOf(changeOf(e.changeId)!.path) }}
+                      <span class="change-add">+{{ diffStats(changeOf(e.changeId)!).added }}</span>
+                      <span class="change-del">-{{ diffStats(changeOf(e.changeId)!).removed }}</span>
+                    </button>
+                  </div>
+                  <div v-else-if="e.kind === 'summary'" class="entry summary">
+                    ── {{ e.text }} ──
+                  </div>
+                  <div v-else-if="e.kind === 'error'" class="entry error">
+                    [错误] {{ e.text }}
+                  </div>
+                  <div v-else class="entry info pre">
+                    {{ e.text }}
+                  </div>
+                </template>
               </div>
             </template>
           </div>
@@ -414,6 +570,22 @@ function basenameOf(path: string): string {
         </div>
       </div>
     </div>
+
+    <!-- 滚动到底部按钮:离开底部时浮现,贴底自动隐藏 -->
+    <Transition name="fade-up">
+      <button
+        v-if="!followBottom"
+        class="scroll-bottom-btn"
+        title="滚动到底部"
+        aria-label="滚动到底部"
+        @click="scrollToBottom"
+      >
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5v14" />
+          <path d="m19 12-7 7-7-7" />
+        </svg>
+      </button>
+    </Transition>
 
     <!-- 对话列最右侧居中的锚点栏:短横杠指示各轮,当前轮高亮,悬浮预览,点击直达 -->
     <aside v-if="state.turns.length > 0" class="turn-rail">
@@ -453,6 +625,58 @@ function basenameOf(path: string): string {
         (本轮还没有回复)
       </div>
     </div>
+
+    <!-- 会话撤回确认弹窗:危险操作二次确认 -->
+    <Teleport to="body">
+      <div v-if="pendingRewind != null" class="modal-overlay" @click.self="closeDialogs">
+        <div class="modal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="rewind-dialog-title">
+          <div id="rewind-dialog-title" class="modal-title">
+            确认撤回本次会话？
+          </div>
+          <div class="modal-body">
+            <p class="modal-warning">
+              危险操作，不可恢复。
+            </p>
+            <p>将回滚本次会话中对文件所做的全部修改，并删除本次会话及其变更记录；删除后无法恢复。</p>
+          </div>
+          <div class="modal-actions">
+            <button :disabled="dialogBusy" @click="closeDialogs">
+              取消
+            </button>
+            <button class="modal-danger" :disabled="dialogBusy" @click="confirmRewind">
+              确认撤回
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <!-- 会话分支确认弹窗:说明记忆保留与压缩截断规则 -->
+    <Teleport to="body">
+      <div v-if="pendingFork != null" class="modal-overlay" @click.self="closeDialogs">
+        <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="fork-dialog-title">
+          <div id="fork-dialog-title" class="modal-title">
+            确认签出新的会话分支？
+          </div>
+          <div class="modal-body">
+            <p>将从当前会话第 {{ pendingFork }} 轮签出一个新的会话分支：</p>
+            <ul class="modal-list">
+              <li>只保留第 {{ pendingFork }} 轮及之后对话的记忆</li>
+              <li>之前的会话记忆会被压缩为摘要，并截断之前的会话</li>
+            </ul>
+            <p>原会话保持不变。</p>
+          </div>
+          <div class="modal-actions">
+            <button :disabled="dialogBusy" @click="closeDialogs">
+              取消
+            </button>
+            <button class="modal-primary" :disabled="dialogBusy" @click="confirmFork">
+              签出分支
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -464,7 +688,6 @@ function basenameOf(path: string): string {
   min-width: 0;
   min-height: 0;
 }
-
 .log {
   flex: 1;
   overflow-y: auto;
@@ -478,7 +701,6 @@ function basenameOf(path: string): string {
   margin: 0 auto;
   padding: 16px 20px 12px;
 }
-
 .cred-banner {
   color: var(--danger);
   border: 1px solid var(--danger-border);
@@ -496,13 +718,11 @@ function basenameOf(path: string): string {
   position: relative;
   border-radius: 8px;
 }
-
 .turn-group.flash {
   background: var(--accent-soft);
   outline: 1px solid var(--accent);
   transition: background 0.3s ease;
 }
-
 .turn-head {
   position: absolute;
   top: 0;
@@ -512,7 +732,6 @@ function basenameOf(path: string): string {
   align-items: center;
   gap: 6px;
 }
-
 .turn-mark {
   font-size: 11px;
   line-height: 16px;
@@ -521,40 +740,119 @@ function basenameOf(path: string): string {
   color: var(--dim);
   background: var(--bg);
 }
-
 .turn-mark:hover {
   color: var(--accent);
 }
-
 .turn-actions {
   display: inline-flex;
-  gap: 6px;
+  align-items: center;
+  gap: 2px;
   opacity: 0;
   transition: opacity 0.12s ease;
 }
-
-.turn-group:hover .turn-actions {
+.turn-group:hover .turn-actions,
+.turn-group:focus-within .turn-actions {
   opacity: 1;
 }
-
-.ta-btn {
-  font-size: 11px;
-  line-height: 16px;
-  padding: 0 8px;
+.ta-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
   background: var(--bg);
   color: var(--dim);
+  transition: color 0.12s ease, background 0.12s ease;
 }
-
-.ta-btn:hover {
+.ta-icon svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.ta-icon:hover {
   color: var(--accent);
+  border-color: transparent;
+  background: var(--accent-soft);
 }
-
-.ta-btn.confirm {
+.ta-icon.danger:hover {
   color: var(--danger);
-  border-color: var(--danger-border);
   background: var(--danger-soft);
 }
 
+/* 撤回/分支确认弹窗(Teleport 到 body,scoped 样式仍随组件作用域) */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay);
+}
+.modal-dialog {
+  width: 400px;
+  max-width: calc(100vw - 48px);
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 10px 32px var(--shadow-color);
+}
+.modal-title {
+  margin-bottom: 8px;
+  font-size: 14px;
+  font-weight: 700;
+}
+.modal-body {
+  margin-bottom: 16px;
+  color: var(--dim);
+  font-size: 13px;
+  line-height: 1.65;
+}
+.modal-body p {
+  margin: 0 0 6px;
+}
+.modal-body p:last-child {
+  margin-bottom: 0;
+}
+.modal-warning {
+  color: var(--danger);
+  font-weight: 600;
+}
+.modal-list {
+  margin: 4px 0 8px;
+  padding-left: 18px;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.modal-danger {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.modal-danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+}
+.modal-primary {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.modal-primary:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
 .entry {
   margin-bottom: 12px;
   max-width: 100%;
@@ -562,10 +860,39 @@ function basenameOf(path: string): string {
   overflow-wrap: break-word;
 }
 
+/* ── 过程详情折叠条:无边框轻量文本样式,箭头为 SVG 图标 ─────── */
+.detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: 2px 0 10px;
+  padding: 2px 4px;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  line-height: 1.6;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+.detail-toggle:hover {
+  color: var(--accent);
+}
+.detail-arrow {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.detail-arrow.open {
+  transform: rotate(90deg);
+}
+.detail-body.nested {
+  border-left: 2px solid var(--border);
+  padding-left: 12px;
+  margin-bottom: 4px;
+}
 .pre {
   white-space: pre-wrap;
 }
-
 .user .prefix {
   color: var(--accent);
   font-weight: 700;
@@ -575,36 +902,28 @@ function basenameOf(path: string): string {
 .user {
   padding-right: 96px;
 }
-
 .assistant {
   color: var(--text);
   padding-right: 8px;
 }
-
 .thinking {
   color: var(--dim);
 }
-
 .thinking .prefix {
   color: var(--dim);
 }
-
 .tool {
   color: var(--accent);
 }
-
 .tool-input {
   color: var(--dim);
 }
-
 .tool-result.ok {
   color: var(--dim);
 }
-
 .tool-result.fail {
   color: var(--danger);
 }
-
 .change-badge {
   display: inline-flex;
   align-items: center;
@@ -620,53 +939,42 @@ function basenameOf(path: string): string {
   cursor: pointer;
   vertical-align: middle;
 }
-
 .change-badge:hover {
   border-color: var(--accent);
   color: var(--accent);
 }
-
 .change-add {
   color: #3fb950;
 }
-
 .change-del {
   color: #f85149;
 }
-
 .summary {
   color: var(--dim);
   font-size: 12px;
   margin: 16px 0;
 }
-
 .error {
   color: var(--danger);
 }
-
 .info {
   color: var(--text);
 }
-
 .live {
   margin-top: 4px;
 }
-
 .live-thinking {
   color: var(--dim);
 }
-
 .live-text {
   color: var(--text);
 }
-
 .spinner {
   color: var(--dim);
   margin-top: 4px;
 }
 
 /* ── 锚点栏:贴对话列最右侧、垂直居中的短横杠列 ─────────────── */
-
 .turn-rail {
   position: absolute;
   right: 10px;
@@ -681,7 +989,6 @@ function basenameOf(path: string): string {
   padding: 6px 4px;
   overflow-y: auto;
 }
-
 .rail-item {
   display: flex;
   align-items: center;
@@ -695,7 +1002,6 @@ function basenameOf(path: string): string {
   border-radius: 4px;
   transition: background 0.12s ease;
 }
-
 .rail-item:hover {
   background: var(--accent-soft);
 }
@@ -710,17 +1016,50 @@ function basenameOf(path: string): string {
   opacity: 0.55;
   transition: background 0.12s ease, width 0.16s ease, opacity 0.12s ease;
 }
-
 .rail-item:hover .rail-bar {
   background: var(--accent);
   opacity: 0.9;
 }
-
 .rail-item.active .rail-bar {
   width: 18px;
   height: 3px;
   background: var(--text);
   opacity: 1;
+}
+
+/* ── 滚动到底部按钮:居中悬浮于对话区底部,离开底部时浮现 ───────── */
+.scroll-bottom-btn {
+  position: absolute;
+  left: 50%;
+  bottom: 2px;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--dim);
+  box-shadow: 0 2px 10px var(--shadow-color);
+  cursor: pointer;
+  transition: color 0.12s ease, border-color 0.12s ease;
+}
+.scroll-bottom-btn:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+.fade-up-enter-active,
+.fade-up-leave-active {
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+.fade-up-enter-from,
+.fade-up-leave-to {
+  opacity: 0;
+  transform: translateX(-50%) translateY(6px);
 }
 
 /* 悬浮详情浮层:贴锚点左侧垂直居中,相对坐标由 clampPreview 收进对话区内 */
@@ -739,25 +1078,21 @@ function basenameOf(path: string): string {
   padding: 10px 12px;
   box-shadow: 0 4px 16px var(--shadow-color);
 }
-
 .rp-head {
   font-size: 12px;
   color: var(--dim);
   margin-bottom: 8px;
 }
-
 .rp-user {
   font-size: 13px;
   border-left: 2px solid var(--accent);
   padding-left: 8px;
   margin-bottom: 8px;
 }
-
 .rp-assistant {
   font-size: 13px;
   color: var(--text);
 }
-
 .rp-empty {
   font-size: 12px;
   color: var(--dim);
