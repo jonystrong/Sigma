@@ -1,13 +1,15 @@
 import type { CommandContext } from '../commands'
-import type { ModelProfile } from '../config/store'
+import type { ModelProfile, SigmaConfig } from '../config/store'
 import type { TurnDeps } from '../core/loop'
 import type { AgentMessage, FileChange, TurnSummary } from '../core/types'
 import type { SigmaCredentials } from '../credentials/store'
 import type { AutoModeGrant } from '../governance/types'
+import type { ChoiceDecision, ChoiceRequest } from '../interaction/types'
 import type { ModelClient } from '../model/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
 import type { Session } from '../session/types'
 import type { ToolContext, ToolSpec } from '../tools/types'
+import type { FileChangeOp } from './file-changes'
 import type {
   AgentEngine,
   AgentEngineOptions,
@@ -15,11 +17,14 @@ import type {
   EngineSnapshot,
   FileChangeRecord,
   ModelListInfo,
+  SavedAttachment,
 } from './types'
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
 // @env node
-import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { cp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import process from 'node:process'
 import { COMMANDS, findCommand, parseCommand } from '../commands'
 import { DEFAULT_MAX_INPUT_TOKENS, DEFAULT_MAX_MESSAGES, ModelSummarizer } from '../compaction'
@@ -36,10 +41,11 @@ import { FileMemoryStore } from '../memory/store'
 import { AnthropicClient, DEFAULT_MAX_TOKENS, DEFAULT_MODEL } from '../model/anthropic'
 import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { SYSTEM_PROMPT } from '../prompts/system'
-import { compressTitle, estimateTokens, listSessions, loadSessionFile, removeSessionById, saveSession, searchSessions } from '../session/store'
+import { compressTitle, estimateTokens, groupSessionFile, isGroupSessionFile, listSessions, loadSessionFile, migrateSessionsToGroups, removeSessionById, saveSession, saveSessionAt, saveSessionToGroup, searchSessions } from '../session/store'
 import { computeTurns, findTurn } from '../session/turns'
 import { createSession } from '../session/types'
 import { createAgentTool } from '../subagent/agent-tool'
+import { askUserTool } from '../tools/ask-user'
 import { bashTool } from '../tools/bash'
 import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
@@ -55,13 +61,54 @@ import { createToolSearchTool } from '../tools/tool-search'
 import { webFetchTool } from '../tools/web-fetch'
 import { webSearchTool } from '../tools/web-search'
 import { writeFileTool } from '../tools/write-file'
-import { mergeFileChange } from './file-changes'
+import { collectToolUseIds, mergeFileChange } from './file-changes'
 import { MAX_CONCURRENT_SESSIONS } from './types'
 
 const CREDENTIALS_EXAMPLE_HINT = '{ "authToken": "<令牌>", "baseURL": "https://open.bigmodel.cn/api/anthropic" }'
 
 /** 每个会话最多保留的变更记录数(超出丢弃最旧的) */
 const MAX_FILE_CHANGES_PER_SESSION = 200
+/** 每会话保留的单次编辑操作上限(分支继承与回滚需要逐次 before) */
+const MAX_CHANGE_OPS_PER_SESSION = 2000
+
+/** 粘贴/上传附件的大小上限与可预览图片上限 */
+const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+const PREVIEW_ATTACHMENT_BYTES = 2 * 1024 * 1024
+const ATTACHMENT_MAX_CHARS = 20000
+const ATTACHMENT_TEXT_EXTS = new Set([
+  '.txt',
+  '.md',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.xml',
+  '.csv',
+  '.tsv',
+  '.js',
+  '.ts',
+  '.tsx',
+  '.jsx',
+  '.vue',
+  '.css',
+  '.scss',
+  '.html',
+  '.py',
+  '.go',
+  '.rs',
+  '.java',
+  '.c',
+  '.h',
+  '.cpp',
+  '.sh',
+  '.bat',
+  '.ps1',
+  '.sql',
+  '.log',
+  '.ini',
+  '.conf',
+  '.env',
+])
 
 /** 全自动授权默认有效期(分钟);到期自动降级为一事一问 */
 const DEFAULT_GRANT_TTL_MINUTES = 30
@@ -140,6 +187,40 @@ class EnginePermissionPrompter {
   }
 }
 
+/** 多方案选择桥:引擎发出 choice-request 事件,宿主经 resolveChoice 回填 */
+class EngineChoicePrompter {
+  private pending = new Map<string, (decision: ChoiceDecision) => void>()
+
+  constructor(private readonly emit: (event: EngineEvent) => void, private readonly sessionId: string) {}
+
+  ask(requestId: string, request: ChoiceRequest): Promise<ChoiceDecision> {
+    return new Promise((resolve) => {
+      this.pending.set(requestId, resolve)
+      this.emit({
+        type: 'choice-request',
+        sessionId: this.sessionId,
+        requestId,
+        request,
+      })
+    })
+  }
+
+  resolve(requestId: string, decision: ChoiceDecision): void {
+    const pending = this.pending.get(requestId)
+    if (!pending)
+      return
+    this.pending.delete(requestId)
+    pending(decision)
+  }
+
+  cancelAll(): void {
+    for (const [id, resolve] of this.pending) {
+      this.pending.delete(id)
+      resolve({ kind: 'cancel' })
+    }
+  }
+}
+
 /**
  * 单个会话的运行时:独占 session/用量账本/工具上下文/中断信号/deps。
  * 多个 runner 并行时各自 emit 带 sessionId 的事件,渲染层据此路由到对应视图。
@@ -151,7 +232,10 @@ interface SessionRunner {
   context: ToolContext
   controller: AbortController | null
   permissioner: EnginePermissionPrompter
+  chooser: EngineChoicePrompter
   deps: TurnDeps
+  /** 会话恢复时的来源文件;组目录会话继续写回原目录,新建会话为空(=默认目录) */
+  sessionFile?: string
 }
 
 /**
@@ -160,15 +244,16 @@ interface SessionRunner {
  */
 async function ensureInitialRunner(params: {
   sessionsDir: string
+  groupDirs: string[]
   currentCwd: string
   openRunner: (id: string) => Promise<SessionRunner>
   applyCwd: (dir: string) => Promise<void>
   makeRunner: (session: Session) => SessionRunner
   notify: (text: string) => void
 }): Promise<SessionRunner> {
-  const { sessionsDir, currentCwd, openRunner, applyCwd, makeRunner, notify } = params
+  const { sessionsDir, groupDirs, currentCwd, openRunner, applyCwd, makeRunner, notify } = params
   try {
-    const sessions = await listSessions(sessionsDir)
+    const sessions = await listSessions(sessionsDir, groupDirs)
     const latest = sessions.find(s => s.messageCount > 0)
     if (latest) {
       const restored = await openRunner(latest.id)
@@ -191,6 +276,67 @@ async function ensureInitialRunner(params: {
 }
 
 /**
+ * 启动时把默认目录里已有(带 cwd)的会话迁到各自组目录 .sigma/<sessionId>/,
+ * 并注册组目录;迁移失败的会话留在原地,下次启动再试。
+ */
+async function migrateGroupSessions(params: {
+  sessionsDir: string
+  register: (cwd: string) => Promise<void>
+  notify: (text: string) => void
+}): Promise<void> {
+  const { sessionsDir, register, notify } = params
+  const migration = await migrateSessionsToGroups(sessionsDir)
+  for (const cwd of migration.cwds)
+    await register(cwd)
+  if (migration.failures.length > 0)
+    notify(migration.failures.join('; '))
+}
+
+function activeProfileOf(config: SigmaConfig): ModelProfile | undefined {
+  return (config.providers ?? []).find(p => p.id === config.activeProviderId)
+}
+
+/** 按入口档案构建客户端:认证字段决定 Bearer / x-api-key,完整 URL 决定路径是否拼接 */
+function clientOfProfile(profile: ModelProfile): ModelClient {
+  return new AnthropicClient({
+    ...(profile.authField === 'API_KEY'
+      ? { apiKey: profile.apiKey }
+      : { authToken: profile.apiKey }),
+    baseURL: profile.baseURL,
+    ...(profile.fullURL
+      ? { fullURL: true }
+      : {}),
+    ...(profile.authField === 'API_KEY'
+      ? { authField: 'API_KEY' }
+      : {}),
+  })
+}
+
+function clientOfCredentials(credentials: SigmaCredentials | null): ModelClient {
+  return new AnthropicClient({
+    ...(credentials?.apiKey
+      ? { apiKey: credentials.apiKey }
+      : {}),
+    ...(credentials?.authToken
+      ? { authToken: credentials.authToken }
+      : {}),
+    ...(credentials?.baseURL
+      ? { baseURL: credentials.baseURL }
+      : {}),
+  })
+}
+
+/** 启动客户端优先级:测试注入 > 启用的官方入口 > credentials.json */
+function initialClient(options: AgentEngineOptions, config: SigmaConfig, credentials: SigmaCredentials | null): ModelClient {
+  if (options.modelClient)
+    return options.modelClient
+  const profile = activeProfileOf(config)
+  return profile
+    ? clientOfProfile(profile)
+    : clientOfCredentials(credentials)
+}
+
+/**
  * 引擎工厂:完成一次性 IO(提示词组装/凭证与配置加载/git 快照)后返回同步接口。
  * 工厂期间产生的 notice 会先缓冲,首次 onEvent 时补发给订阅者。
  */
@@ -205,6 +351,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   const auditDir = options.auditDir ?? resolve(sessionsDir, '..')
 
   const { config, warning: configWarning } = await loadConfig(configPath)
+  /** 已注册存在组目录会话的工作目录(config.json 的 sessionGroups) */
+  const groupRoots = new Set<string>((config.sessionGroups ?? []).map(dir => resolve(dir)))
   // 凭证位置可由用户在设置里改,存 config.json;旧配置没有该字段就走默认
   let credentialsPath = options.credentialsPath ?? config.credentialsPath ?? join(homedir(), '.sigma', 'credentials.json')
   let currentCwd = options.cwd ?? config.cwd ?? process.cwd()
@@ -237,6 +385,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
   /** 内存缓存:sessionId -> 变更记录(新的在前);磁盘文件为持久层 */
   const changeLogs = new Map<string, FileChangeRecord[]>()
+  /** 内存缓存:sessionId -> 逐次编辑操作(按时间先后);供分支会话继承窗口内变更 */
+  const changeOps = new Map<string, FileChangeOp[]>()
 
   /** 审计:append-only,写失败只提示不阻塞 */
   const audit = new FileAuditSink(auditDir, (error) => {
@@ -268,6 +418,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   }
 
   const changeLogFileOf = (sessionId: string): string => join(changesDir, `${sessionId}.json`)
+  const changeOpsFileOf = (sessionId: string): string => join(changesDir, `${sessionId}.ops.json`)
 
   /** 从磁盘装载某会话的变更记录(缺失/损坏视为空;进程内缓存复用) */
   async function loadChangeLog(sessionId: string): Promise<FileChangeRecord[]> {
@@ -309,13 +460,68 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     }
   }
 
-  /** 记录一次文件变更:按文件聚合进缓存并落盘(新的在前,超出上限丢最旧) */
+  /** 从磁盘装载某会话的逐次编辑操作(缺失/损坏视为空;进程内缓存复用) */
+  async function loadChangeOps(sessionId: string): Promise<FileChangeOp[]> {
+    const cached = changeOps.get(sessionId)
+    if (cached)
+      return cached
+    let ops: FileChangeOp[] = []
+    try {
+      const parsed = JSON.parse(await readFile(changeOpsFileOf(sessionId), 'utf8')) as unknown
+      if (Array.isArray(parsed)) {
+        ops = parsed.filter((item): item is FileChangeOp =>
+          item != null
+          && typeof item === 'object'
+          && typeof (item as FileChangeOp).toolUseId === 'string'
+          && typeof (item as FileChangeOp).path === 'string'
+          && typeof (item as FileChangeOp).before === 'string'
+          && typeof (item as FileChangeOp).after === 'string'
+          && typeof (item as FileChangeOp).at === 'number'
+          && ((item as FileChangeOp).status === 'created'
+            || (item as FileChangeOp).status === 'modified'
+            || (item as FileChangeOp).status === 'deleted'),
+        )
+      }
+    }
+    catch {
+      // 文件不存在或损坏:按空列表处理
+    }
+    changeOps.set(sessionId, ops)
+    return ops
+  }
+
+  /** 逐次编辑操作写盘;失败只发警告 */
+  async function writeChangeOps(sessionId: string, ops: FileChangeOp[]): Promise<void> {
+    try {
+      await mkdir(changesDir, { recursive: true })
+      await writeFile(changeOpsFileOf(sessionId), JSON.stringify(ops), 'utf8')
+    }
+    catch (err) {
+      emit({ type: 'notice', text: `[变更操作保存失败] ${err instanceof Error
+        ? err.message
+        : String(err)}`, level: 'warn' })
+    }
+  }
+
+  /** 记录一次文件变更:按文件聚合进缓存并落盘(新的在前,超出上限丢最旧),同时保留逐次操作 */
   async function appendFileChange(sessionId: string, toolUseId: string, change: FileChange, at: number): Promise<void> {
     const records = await loadChangeLog(sessionId)
     mergeFileChange(records, sessionId, toolUseId, change, at)
     if (records.length > MAX_FILE_CHANGES_PER_SESSION)
       records.length = MAX_FILE_CHANGES_PER_SESSION
     await writeChangeLog(sessionId, records)
+    const ops = await loadChangeOps(sessionId)
+    ops.push({
+      toolUseId,
+      at,
+      path: change.path,
+      before: change.before,
+      after: change.after,
+      status: change.status,
+    })
+    if (ops.length > MAX_CHANGE_OPS_PER_SESSION)
+      ops.splice(0, ops.length - MAX_CHANGE_OPS_PER_SESSION)
+    await writeChangeOps(sessionId, ops)
   }
 
   /**
@@ -345,31 +551,16 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     }
     await queueChangeLog(async () => {
       changeLogs.delete(sessionId)
+      changeOps.delete(sessionId)
       await rm(changeLogFileOf(sessionId), { force: true }).catch(() => {})
+      await rm(changeOpsFileOf(sessionId), { force: true }).catch(() => {})
     })
     return { reverted, failures }
   }
 
-  const getActiveProfile = (): ModelProfile | undefined =>
-    (config.providers ?? []).find(p => p.id === config.activeProviderId)
-
+  const getActiveProfile = (): ModelProfile | undefined => activeProfileOf(config)
   const clientRef: { current: ModelClient } = {
-    current: options.modelClient ?? (getActiveProfile()
-      ? new AnthropicClient({
-          authToken: getActiveProfile()?.apiKey,
-          baseURL: getActiveProfile()?.baseURL,
-        })
-      : new AnthropicClient({
-          ...(credentials?.apiKey
-            ? { apiKey: credentials.apiKey }
-            : {}),
-          ...(credentials?.authToken
-            ? { authToken: credentials.authToken }
-            : {}),
-          ...(credentials?.baseURL
-            ? { baseURL: credentials.baseURL }
-            : {}),
-        })),
+    current: initialClient(options, config, credentials),
   }
   let authConfigured = credentials !== null || !!getActiveProfile()
 
@@ -379,10 +570,167 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   const runners = new Map<string, SessionRunner>()
   let activeId = ''
 
+  /** 换客户端时同步到所有在跑会话,避免只有当前会话生效 */
+  const setClient = (client: ModelClient): void => {
+    clientRef.current = client
+    for (const runner of runners.values())
+      runner.deps.model = client
+  }
+
+  /**
+   * 启用某个模型入口并切到指定模型:客户端(地址/令牌)与所有会话的 modelId 一起换,
+   * 保证切换后用的是该入口对应模型的能力,而不是只改一个模型名。
+   */
+  const applyProfile = async (profile: ModelProfile, activeModel: string): Promise<void> => {
+    config.activeProviderId = profile.id
+    setClient(clientOfProfile(profile))
+    authConfigured = true
+    for (const runner of runners.values())
+      runner.deps.modelId = activeModel
+    // 同步写回 config.model,保证重启后仍以该入口的模型启动,与界面显示一致
+    config.model = activeModel
+    const models = config.models ?? DEFAULT_MODEL_CANDIDATES
+    if (!models.includes(activeModel)) {
+      models.push(activeModel)
+      config.models = models
+    }
+    await saveConfig({ ...config }, configPath)
+  }
+
+  /** 查询/删除会话时要扫的组目录:已注册目录 + 组元数据 + 当前与在跑会话的工作目录 */
+  const groupDirs = (): string[] => {
+    const roots = [
+      ...groupRoots,
+
+      ...Object.keys(config.groups ?? {}),
+
+      currentCwd,
+
+      ...[
+        ...runners.values(),
+      ].map(r => r.session.cwd ?? ''),
+    ]
+    return [
+      ...new Set<string>(roots.filter(Boolean).map(dir => resolve(dir))),
+    ]
+  }
+
+  /** 注册存在组目录会话的工作目录,持久化到 config.json 供下次启动扫描 */
+  const registerGroupRoot = async (cwd: string): Promise<void> => {
+    const root = resolve(cwd)
+    if (root === resolve(sessionsDir) || groupRoots.has(root))
+      return
+    groupRoots.add(root)
+    config.sessionGroups = [...groupRoots]
+    await saveConfig({ ...config }, configPath)
+  }
+
+  /**
+   * 会话记录所在目录:组目录会话是 <cwd>/.sigma/<id>/,
+   * 默认目录会话是 sessions/<id>/(与 <id>.json 同级的同名目录)。
+   */
+  const sessionDirOf = async (id: string): Promise<string> => {
+    const runner = runners.get(id)
+    if (runner?.sessionFile && isGroupSessionFile(runner.sessionFile))
+      return dirname(runner.sessionFile)
+    const sessions = await listSessions(sessionsDir, groupDirs())
+    const found = sessions.find(s => s.id === id)
+    if (found && isGroupSessionFile(found.file))
+      return dirname(found.file)
+    return join(sessionsDir, id)
+  }
+
+  /** 会话附件缓存目录(与会话记录同目录,删除会话时一并清理) */
+  const attachmentsDirOf = async (id: string): Promise<string> =>
+    join(await sessionDirOf(id), 'attachments')
+
+  /** 允许删的缓存文件必须在 <根>/<sessionId>/attachments/ 下 */
+  const isSessionAttachment = (target: string): boolean => {
+    const roots = [
+      sessionsDir,
+
+      ...groupDirs().map(cwd => join(cwd, '.sigma')),
+    ]
+    return roots.some((root) => {
+      const rel = relative(root, target)
+      const parts = rel.split(/[\\/]/)
+      return parts.length === 3
+        && parts[1] === 'attachments'
+        && !parts.includes('..')
+        && !isAbsolute(rel)
+    })
+  }
+
+  /** 删除会话的整个缓存目录(默认目录 + 已注册组目录都扫) */
+  const removeSessionAttachments = async (id: string): Promise<void> => {
+    const dirs = [
+      join(sessionsDir, id),
+      ...groupDirs().map(cwd => join(cwd, '.sigma', id)),
+    ]
+    for (const dir of dirs)
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+
+  /** 剪贴板里没名字的文件给个兜底名 */
+  const attachmentNameOf = (name: string, mime: string): string => {
+    const safe = basename(name || '').replace(/[\\/:*?"<>|]/g, '_').trim()
+    if (safe)
+      return safe
+    const subtype = mime.split('/')[1]?.split(';')[0]?.replace(/[^a-z0-9]/gi, '') || 'bin'
+    return `pasted-${Date.now()}.${subtype}`
+  }
+
+  const saveAttachment = async (input: { name: string, mimeType: string, data: string }): Promise<SavedAttachment> => {
+    const runner = runners.get(activeId)
+    if (!runner)
+      throw new Error('找不到当前会话')
+    const buffer = Buffer.from(input.data, 'base64')
+    if (buffer.length === 0)
+      throw new Error('附件内容为空')
+    if (buffer.length > MAX_ATTACHMENT_BYTES)
+      throw new Error(`附件过大,上限 ${MAX_ATTACHMENT_BYTES / 1024 / 1024} MB`)
+    const mime = input.mimeType || 'application/octet-stream'
+    const name = attachmentNameOf(input.name, mime)
+    const dir = await attachmentsDirOf(runner.id)
+    await mkdir(dir, { recursive: true })
+    const path = join(dir, `${randomUUID().slice(0, 8)}-${name}`)
+    await writeFile(path, buffer)
+
+    const isImage = /^image\//i.test(mime)
+    const textLike = !isImage
+      && (mime.startsWith('text/') || mime === 'application/json' || ATTACHMENT_TEXT_EXTS.has(extname(name).toLowerCase()))
+      && !buffer.includes(0)
+    const full = textLike
+      ? buffer.toString('utf8')
+      : ''
+    return {
+      path,
+      name,
+      mimeType: mime,
+      size: buffer.length,
+      isImage,
+      binary: !textLike,
+      content: full.slice(0, ATTACHMENT_MAX_CHARS),
+      truncated: full.length > ATTACHMENT_MAX_CHARS,
+      ...(isImage && buffer.length <= PREVIEW_ATTACHMENT_BYTES
+        ? { preview: `data:${mime};base64,${input.data}` }
+        : {}),
+    }
+  }
+
+  const removeAttachment = async (path: string): Promise<void> => {
+    const target = resolve(path)
+    if (!isSessionAttachment(target))
+      throw new Error(`不是会话附件缓存: ${path}`)
+    await rm(target, { force: true })
+  }
+
   for (const tool of options.toolSpecs ?? CORE_TOOLS)
     registry.register(tool)
   for (const tool of options.deferredToolSpecs ?? DEFERRED_TOOLS)
     registry.register(tool, { deferred: true })
+  // 交互工具永远可用:注入工具面替换核心工具时也不该丢掉"让用户选择"的通道
+  registry.register(askUserTool)
   registry.register(createAgentTool({
     getClient: () => clientRef.current,
     getModelId: () => runners.get(activeId)?.deps.modelId ?? model,
@@ -442,6 +790,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     const tracker = new UsageTracker()
     const context: ToolContext = { cwd: session.cwd ?? currentCwd, env: {}, signal: undefined }
     const permissioner = new EnginePermissionPrompter(emit, session.id)
+    const chooser = new EngineChoicePrompter(emit, session.id)
     const deps: TurnDeps = {
       model: clientRef.current,
       modelId: model,
@@ -468,6 +817,12 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
           return allow
             ? { decision: 'allow' }
             : { decision: 'deny', reason: '用户拒绝' }
+        },
+      },
+      choicePrompter: {
+        ask: async (request) => {
+          const requestId = `choice-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+          return chooser.ask(requestId, request)
         },
       },
       onEvent: (event) => {
@@ -502,6 +857,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       context,
       controller: null,
       permissioner,
+      chooser,
       deps,
     }
   }
@@ -538,7 +894,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     if (runners.get(runner.id) !== runner)
       return
     try {
-      await saveSession(runner.session, sessionsDir)
+      if (runner.sessionFile)
+        await saveSessionAt(runner.session, runner.sessionFile)
+      else
+        runner.sessionFile = await saveSession(runner.session, sessionsDir)
     }
     catch (err) {
       emit({ type: 'notice', text: `[会话保存失败] ${err instanceof Error
@@ -649,12 +1008,13 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     const existing = runners.get(id)
     if (existing)
       return existing
-    const sessions = await listSessions(sessionsDir)
+    const sessions = await listSessions(sessionsDir, groupDirs())
     const target = sessions.find(s => s.id === id)
     if (!target)
       throw new Error(`找不到会话 ${id}`)
     const restored = await loadSessionFile(target.file)
     const runner = makeRunner(restored)
+    runner.sessionFile = target.file
     runners.set(id, runner)
     return runner
   }
@@ -697,7 +1057,11 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   }
 
   const engine: AgentEngine = {
-    cwd: currentCwd,
+    // 动态读取当前工作目录:切会话/切组后主进程的文件浏览与终端必须跟随新目录,
+    // 不能用创建引擎时的初始 cwd(否则会一直指向旧会话目录)
+    get cwd() {
+      return currentCwd
+    },
     snapshot(sessionId?: string): EngineSnapshot {
       const runner = runnerOf(sessionId)
       return {
@@ -820,6 +1184,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         return
       runner.controller.abort()
       runner.permissioner.cancelAll()
+      runner.chooser.cancelAll()
     },
     runningSessions: () => runningIds(),
     async newSession(cwd) {
@@ -935,6 +1300,24 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       // 工作目录即会话分组:当前会话跟随切到新组
       runner.session.cwd = currentCwd
       runner.context.cwd = currentCwd
+      // 组目录会话随分组搬家;默认目录里的新建会话保持原位
+      if (runner.sessionFile && isGroupSessionFile(runner.sessionFile)) {
+        const next = groupSessionFile(currentCwd, runner.id)
+        if (resolve(next) !== resolve(runner.sessionFile)) {
+          const oldDir = dirname(runner.sessionFile)
+          const oldAttachments = join(oldDir, 'attachments')
+          await saveSessionToGroup(runner.session, currentCwd)
+          runner.sessionFile = next
+          // 附件缓存随会话记录一起搬到新组目录
+          const info = await stat(oldAttachments).catch(() => null)
+          if (info?.isDirectory()) {
+            await cp(oldAttachments, join(dirname(next), 'attachments'), { recursive: true })
+            await rm(oldAttachments, { recursive: true, force: true }).catch(() => {})
+          }
+          await rm(oldDir, { recursive: true, force: true }).catch(() => {})
+        }
+        await registerGroupRoot(currentCwd)
+      }
       emitSessionChanged(runner)
       emit({ type: 'notice', text: `工作目录已切换:${currentCwd}`, level: 'info' })
     },
@@ -956,7 +1339,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       emitFocusChanged()
     },
     async removeSession(id) {
-      const removed = await removeSessionById(id, sessionsDir)
+      const removed = await removeSessionById(id, sessionsDir, groupDirs())
       // 磁盘上没有文件 ≠ 删不掉:回合进行中的会话尚未落盘(persistRunner 在回合收尾才执行),
       // 此刻内存里仍有 runner,必须照常走删除流程;否则回合结束后又会把文件写回来
       const victim = runners.get(id)
@@ -968,11 +1351,16 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       if (victim?.controller) {
         victim.controller.abort()
         victim.permissioner.cancelAll()
+        victim.chooser.cancelAll()
       }
       runners.delete(id)
       // 变更记录随会话一并清除,避免残留已删会话的 diff
       changeLogs.delete(id)
+      changeOps.delete(id)
       await rm(changeLogFileOf(id), { force: true }).catch(() => {})
+      await rm(changeOpsFileOf(id), { force: true }).catch(() => {})
+      // 会话附件缓存随会话一起删除(组目录会话的整个 <id>/ 目录已由 removeSessionById 清掉)
+      await removeSessionAttachments(id)
       const wasActive = id === activeId
       if (wasActive) {
         // 重置一个内存态空会话作为新的活动会话,但不落盘:
@@ -990,7 +1378,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         ? '(当前会话已重置)'
         : ''}`, level: 'info' })
     },
-    listSessions: () => listSessions(sessionsDir),
+    listSessions: () => listSessions(sessionsDir, groupDirs()),
+    saveAttachment,
+    removeAttachment,
     history: (sessionId?: string) => runnerOf(sessionId).session.messages,
     listTurns: (sessionId?: string) => computeTurns(runnerOf(sessionId).session.messages),
     async rewindToTurn(index) {
@@ -1003,7 +1393,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       // 删除本次会话:会话文件、内存 runner 与变更记录一并移除,活动会话重置为未落盘的新会话
       runners.delete(id)
       runner.permissioner.cancelAll()
-      await removeSessionById(id, sessionsDir)
+      runner.chooser.cancelAll()
+      await removeSessionById(id, sessionsDir, groupDirs())
+      await removeSessionAttachments(id)
       const freshRunner = makeRunner(createSession(currentCwd))
       runners.set(freshRunner.id, freshRunner)
       activeId = freshRunner.id
@@ -1058,8 +1450,34 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         fork.messages = kept
       }
       fork.title = compressTitle(turn.userText)
-      await saveSession(fork, sessionsDir)
+      const forkFile = await saveSession(fork, sessionsDir)
+      // 分支会话继承当前窗口内(本轮及之后消息)的全部文件变更:
+      // 用源会话的逐次编辑操作重建聚合记录,before 取窗口内首次编辑前的状态,
+      // 这样撤回分支时回滚的是整个会话窗口的修改,而不是只回滚签出之后的新改动。
+      const keptToolIds = collectToolUseIds(kept)
+      await queueChangeLog(async () => {
+        if (keptToolIds.size === 0)
+          return
+        const sourceOps = await loadChangeOps(sourceId)
+        const inherited = sourceOps.filter(op => keptToolIds.has(op.toolUseId))
+        if (inherited.length === 0)
+          return
+        const records: FileChangeRecord[] = []
+        for (const op of inherited) {
+          mergeFileChange(records, fork.id, op.toolUseId, {
+            path: op.path,
+            before: op.before,
+            after: op.after,
+            status: op.status,
+          }, op.at)
+        }
+        changeLogs.set(fork.id, records)
+        await writeChangeLog(fork.id, records)
+        changeOps.set(fork.id, inherited)
+        await writeChangeOps(fork.id, inherited)
+      })
       const forkRunner = makeRunner(fork)
+      forkRunner.sessionFile = forkFile
       runners.set(fork.id, forkRunner)
       activeId = fork.id
       rebuildTracker(forkRunner)
@@ -1072,7 +1490,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         level: 'info',
       })
     },
-    searchSessions: query => searchSessions(query, sessionsDir),
+    searchSessions: query => searchSessions(query, sessionsDir, 40, groupDirs()),
     listFileChanges: (sessionId?) =>
       queueChangeLog(async () => [
         ...(await loadChangeLog(sessionId ?? activeId)),
@@ -1080,7 +1498,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     clearFileChanges: (sessionId?) => queueChangeLog(async () => {
       const id = sessionId ?? activeId
       changeLogs.delete(id)
+      changeOps.delete(id)
       await rm(changeLogFileOf(id), { force: true }).catch(() => {})
+      await rm(changeOpsFileOf(id), { force: true }).catch(() => {})
     }),
     getModels(): ModelListInfo {
       return {
@@ -1107,6 +1527,13 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         : ''}`, level: 'info' })
     },
     async switchModel(id) {
+      // 模型归属某个入口时,连入口(地址/令牌/客户端)一起切换,真正用上对应模型的能力
+      const owner = (config.providers ?? []).find(p => (p.models ?? []).includes(id))
+      if (owner) {
+        await applyProfile(owner, id)
+        emit({ type: 'notice', text: `已切换模型:${id} → 入口「${owner.name}」`, level: 'info' })
+        return
+      }
       for (const runner of runners.values())
         runner.deps.modelId = id
       const models = config.models ?? DEFAULT_MODEL_CANDIDATES
@@ -1122,7 +1549,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         profiles: [
           ...(config.providers ?? []),
         ],
-        activeProviderId: config.activeProviderId,
+        activeProfileId: config.activeProviderId,
         activeModel: depsOfActive()?.modelId ?? model,
       }
     },
@@ -1138,11 +1565,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       }
       config.providers = providers
       // 更新的是当前启用入口:重建客户端立即生效(对所有会话 runner)
-      if (profile.id === config.activeProviderId) {
-        clientRef.current = new AnthropicClient({ authToken: profile.apiKey, baseURL: profile.baseURL })
-        for (const runner of runners.values())
-          runner.deps.model = clientRef.current
-      }
+      if (profile.id === config.activeProviderId)
+        setClient(clientOfProfile(profile))
       await saveConfig({ ...config, providers }, configPath)
       emit({ type: 'notice', text: `模型入口「${profile.name}」已保存`, level: 'info' })
     },
@@ -1152,19 +1576,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       if (config.activeProviderId === id) {
         config.activeProviderId = undefined
         // 回退到 credentials.json 兼容路径
-        clientRef.current = new AnthropicClient({
-          ...(credentials?.apiKey
-            ? { apiKey: credentials.apiKey }
-            : {}),
-          ...(credentials?.authToken
-            ? { authToken: credentials.authToken }
-            : {}),
-          ...(credentials?.baseURL
-            ? { baseURL: credentials.baseURL }
-            : {}),
-        })
-        for (const runner of runners.values())
-          runner.deps.model = clientRef.current
+        setClient(clientOfCredentials(credentials))
         authConfigured = credentials !== null
       }
       await saveConfig({ ...config, providers }, configPath)
@@ -1174,24 +1586,19 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       const profile = (config.providers ?? []).find(p => p.id === id)
       if (!profile)
         throw new Error(`找不到模型入口 ${id}`)
-      config.activeProviderId = id
-      clientRef.current = new AnthropicClient({ authToken: profile.apiKey, baseURL: profile.baseURL })
-      for (const runner of runners.values())
-        runner.deps.model = clientRef.current
-      authConfigured = true
       const activeModel = modelId ?? profile.fallbackModel ?? profile.models[0] ?? (depsOfActive()?.modelId ?? model)
-      for (const runner of runners.values())
-        runner.deps.modelId = activeModel
-      // 同步写回 config.model,保证重启后仍以该入口的模型启动,与界面显示一致
-      config.model = activeModel
-      await saveConfig({ ...config }, configPath)
+      await applyProfile(profile, activeModel)
       emit({ type: 'notice', text: `已启用模型入口「${profile.name}」:${activeModel}`, level: 'info' })
     },
     async fetchProviderModels(input) {
-      const url = `${input.baseURL.replace(/\/+$/, '')}/v1/models`
+      const url = input.fullURL
+        ? input.baseURL
+        : `${input.baseURL.replace(/\/+$/, '')}/v1/models`
       const response = await fetch(url, {
         headers: {
-          'Authorization': `Bearer ${input.apiKey}`,
+          ...(input.authField === 'API_KEY'
+            ? { 'x-api-key': input.apiKey }
+            : { Authorization: `Bearer ${input.apiKey}` }),
           'anthropic-version': '2023-06-01',
         },
         signal: AbortSignal.timeout(15000),
@@ -1221,25 +1628,20 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       await writeCredentialsFile(merged, credentialsPath)
       credentials = merged
       authConfigured = true
-      clientRef.current = new AnthropicClient({
-        ...(credentials?.apiKey
-          ? { apiKey: credentials.apiKey }
-          : {}),
-        ...(credentials?.authToken
-          ? { authToken: credentials.authToken }
-          : {}),
-        ...(credentials?.baseURL
-          ? { baseURL: credentials.baseURL }
-          : {}),
-      })
-      for (const runner of runners.values())
-        runner.deps.model = clientRef.current
+      // 启用了模型入口时客户端由入口驱动,这里只换 credentials.json 兼容路径
+      if (!getActiveProfile())
+        setClient(clientOfCredentials(credentials))
       emit({ type: 'notice', text: '凭证已保存并生效(credentials.json)', level: 'info' })
     },
     resolvePermission(requestId, allow) {
       // 权限请求广播给所有 runner,只有发起者持有该 requestId
       for (const runner of runners.values())
         runner.permissioner.resolve(requestId, allow)
+    },
+    resolveChoice(requestId, decision) {
+      // 选择请求同样广播,只有发起者持有该 requestId
+      for (const runner of runners.values())
+        runner.chooser.resolve(requestId, decision)
     },
     getCredentialsPath: () => credentialsPath,
     async setCredentialsPath(path) {
@@ -1257,21 +1659,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       await saveConfig({ ...config }, configPath)
       authConfigured = credentials !== null || !!getActiveProfile()
       // 启用了模型入口时客户端由入口驱动,这里只换 credentials.json 兼容路径
-      if (!getActiveProfile()) {
-        clientRef.current = new AnthropicClient({
-          ...(credentials.apiKey
-            ? { apiKey: credentials.apiKey }
-            : {}),
-          ...(credentials.authToken
-            ? { authToken: credentials.authToken }
-            : {}),
-          ...(credentials.baseURL
-            ? { baseURL: credentials.baseURL }
-            : {}),
-        })
-        for (const runner of runners.values())
-          runner.deps.model = clientRef.current
-      }
+      if (!getActiveProfile())
+        setClient(clientOfCredentials(credentials))
       emit({ type: 'notice', text: `凭证文件已切换:${credentialsPath}`, level: 'info' })
     },
     getGroupMeta: () => ({ ...config.groups }),
@@ -1303,10 +1692,22 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
   }
 
+  // 已有会话迁到各自组目录的 .sigma/<sessionId>/;新建会话仍写默认目录。
+  await migrateGroupSessions({
+    sessionsDir,
+    register: registerGroupRoot,
+    notify: text => emit({
+      type: 'notice',
+      text: `[会话迁移失败,已保留原文件] ${text}`,
+      level: 'warn',
+    }),
+  })
+
   // 启动时优先恢复最近一次有内容的会话:对话历史与变更记录都挂在会话名下,
   // 每次启动都新建会话会让用户看到空的变更面板,误以为记录丢失
   const initial = await ensureInitialRunner({
     sessionsDir,
+    groupDirs: groupDirs(),
     currentCwd,
     openRunner,
     applyCwd,

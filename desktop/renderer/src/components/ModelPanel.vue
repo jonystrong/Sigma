@@ -1,10 +1,27 @@
 <script setup lang="ts">
-import type { ModelProfile, ModelProfilesInfo } from '../sigma'
+import type { AuthField, ModelProfile, ModelProfilesInfo, UpstreamFormat } from '../sigma'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { activateProfile, fetchModels, loadProfiles, removeProfile, saveProfile, state } from '../store'
+import HelpTip from './HelpTip.vue'
 import SelectMenu from './SelectMenu.vue'
 
 interface AliasRow { display: string, actual: string }
+
+/** 高级选项文案与落盘值分离:config.json 里存稳定的短标识 */
+const UPSTREAM_OPTIONS: Array<{ value: UpstreamFormat, label: string }> = [
+  { value: 'anthropic', label: 'Anthropic Messages(原生)' },
+  { value: 'openai-chat', label: 'OpenAI Chat Completions(需开启路由)' },
+  { value: 'openai-responses', label: 'OpenAI Responses API(需开启路由)' },
+  { value: 'gemini', label: 'Gemini Native generateContent (需开启路由)' },
+]
+const AUTH_OPTIONS: Array<{ value: AuthField, label: string }> = [
+  { value: 'AUTH_TOKEN', label: 'ANTHROPIC AUTH TOKEN(默认)' },
+  { value: 'API_KEY', label: 'ANTHROPIC APIKEY' },
+]
+
+const UPSTREAM_TIP = '看供应商原生支持哪种协议：Anthropic Messages 原样转发、不转换格式；其余三种由路由转成 Anthropic Messages。'
+const FULL_URL_TIP = '端点路径不标准的网关才需要：地址填完整请求地址，路由原样使用、不再拼接路径。'
+const AUTH_FIELD_TIP = '直连时是写进 settings.json 的变量名；经过路由时，AUTH_TOKEN 以 Bearer、API_KEY 以 x-api-key 发给上游。'
 
 interface Draft {
   /** '' 表示尚未落盘的新建草稿 */
@@ -17,6 +34,9 @@ interface Draft {
   models: string[]
   aliasRows: AliasRow[]
   fallbackModel: string
+  upstreamFormat: UpstreamFormat
+  fullURL: boolean
+  authField: AuthField
 }
 
 function blankDraft(): Draft {
@@ -30,6 +50,9 @@ function blankDraft(): Draft {
     models: [],
     aliasRows: [],
     fallbackModel: '',
+    upstreamFormat: 'anthropic',
+    fullURL: false,
+    authField: 'AUTH_TOKEN',
   }
 }
 
@@ -37,6 +60,25 @@ const draft = ref<Draft>(blankDraft())
 const selectedId = ref('')
 const showKey = ref(false)
 const fetching = ref(false)
+const advancedOpen = ref(false)
+
+/** 统一下拉 SelectMenu 候选是纯字符串:以 label 展示,选中后换回短标识落盘 */
+const upstreamLabels = UPSTREAM_OPTIONS.map(o => o.label)
+const authLabels = AUTH_OPTIONS.map(o => o.label)
+const upstreamLabel = computed(() => UPSTREAM_OPTIONS.find(o => o.value === draft.value.upstreamFormat)?.label ?? '')
+const authLabel = computed(() => AUTH_OPTIONS.find(o => o.value === draft.value.authField)?.label ?? '')
+
+function onUpstreamPick(label: string): void {
+  const hit = UPSTREAM_OPTIONS.find(o => o.label === label)
+  if (hit)
+    draft.value.upstreamFormat = hit.value
+}
+
+function onAuthPick(label: string): void {
+  const hit = AUTH_OPTIONS.find(o => o.label === label)
+  if (hit)
+    draft.value.authField = hit.value
+}
 
 /** 当前启用入口名,抽屉头部副标题用 */
 const activeName = computed(() => {
@@ -44,6 +86,22 @@ const activeName = computed(() => {
   if (!info?.activeProfileId)
     return ''
   return info.profiles.find(p => p.id === info.activeProfileId)?.name ?? ''
+})
+
+/** 折叠态下用一句话标注已改动的高级项 */
+const advancedSummary = computed(() => {
+  const d = draft.value
+  const label = UPSTREAM_OPTIONS.find(o => o.value === d.upstreamFormat)?.label ?? ''
+  const parts: string[] = []
+  if (d.upstreamFormat !== 'anthropic')
+    parts.push(label)
+  if (d.fullURL)
+    parts.push('完整 URL')
+  if (d.authField !== 'AUTH_TOKEN')
+    parts.push('ANTHROPIC APIKEY')
+  return parts.length > 0
+    ? parts.join(' · ')
+    : '默认'
 })
 
 const nameErr = ref('')
@@ -74,6 +132,9 @@ function loadIntoDraft(p: ModelProfile): void {
     models: [...p.models],
     aliasRows: Object.entries(p.aliases).map(([display, actual]) => ({ display, actual: actual ?? '' })),
     fallbackModel: p.fallbackModel ?? '',
+    upstreamFormat: p.upstreamFormat ?? 'anthropic',
+    fullURL: p.fullURL ?? false,
+    authField: p.authField ?? 'AUTH_TOKEN',
   }
   selectedId.value = p.id
   clearFeedback()
@@ -158,7 +219,12 @@ async function fetchModelList(): Promise<void> {
   }
   fetching.value = true
   try {
-    const ids = await fetchModels(baseURL, apiKey)
+    const ids = await fetchModels({
+      baseURL,
+      apiKey,
+      fullURL: draft.value.fullURL,
+      authField: draft.value.authField,
+    })
     const set = new Set(draft.value.models)
     let added = 0
     for (const id of ids) {
@@ -216,6 +282,9 @@ async function saveCurrent(): Promise<ModelProfile | null> {
     ...(draft.value.fallbackModel
       ? { fallbackModel: draft.value.fallbackModel }
       : {}),
+    upstreamFormat: draft.value.upstreamFormat,
+    fullURL: draft.value.fullURL,
+    authField: draft.value.authField,
   }
   // 先锁定选中态再刷新档案列表,避免 state.profiles 变化时 watch 把草稿重置成别的入口
   const prevId = draft.value.id
@@ -371,6 +440,51 @@ function close(): void {
             <span class="flabel">请求地址 <em v-if="urlErr" class="err">{{ urlErr }}</em></span>
             <input v-model="draft.baseURL" placeholder="https://open.bigmodel.cn/api/anthropic">
           </label>
+          <div class="advanced">
+            <button
+              class="adv-toggle"
+              :aria-expanded="advancedOpen"
+              @click="advancedOpen = !advancedOpen"
+            >
+              <svg class="adv-caret" :class="{ open: advancedOpen }" viewBox="0 0 16 16" aria-hidden="true">
+                <path d="M6 4l4 4-4 4" />
+              </svg>
+              <span class="adv-title">高级选项</span>
+              <span class="adv-summary">{{ advancedSummary }}</span>
+            </button>
+            <div v-if="advancedOpen" class="adv-body">
+              <div class="field">
+                <span class="flabel">上游格式 <HelpTip :text="UPSTREAM_TIP" /></span>
+                <SelectMenu
+                  :model-value="upstreamLabel"
+                  :options="upstreamLabels"
+                  @update:model-value="onUpstreamPick"
+                />
+              </div>
+              <div class="field">
+                <span class="flabel">完整 URL <HelpTip :text="FULL_URL_TIP" /></span>
+                <button
+                  class="switch"
+                  role="switch"
+                  :aria-checked="draft.fullURL"
+                  @click="draft.fullURL = !draft.fullURL"
+                >
+                  <span class="switch-track" :class="{ on: draft.fullURL }">
+                    <span class="switch-knob" />
+                  </span>
+                  <span class="switch-label">{{ draft.fullURL ? '已开启' : '关闭' }}</span>
+                </button>
+              </div>
+              <div class="field">
+                <span class="flabel">认证字段 <HelpTip :text="AUTH_FIELD_TIP" /></span>
+                <SelectMenu
+                  :model-value="authLabel"
+                  :options="authLabels"
+                  @update:model-value="onAuthPick"
+                />
+              </div>
+            </div>
+          </div>
           <div class="section">
             <span class="section-title">模型与映射</span>
           </div>
@@ -720,6 +834,121 @@ function close(): void {
   font-style: normal;
 }
 
+/* 高级选项:默认折叠,展开后三项各带问号说明 */
+.advanced {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.adv-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 22px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+
+.adv-toggle:hover .adv-title {
+  color: var(--accent);
+}
+
+.adv-caret {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: var(--dim);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: transform 0.16s ease;
+}
+
+.adv-caret.open {
+  transform: rotate(90deg);
+  stroke: var(--accent);
+}
+
+.adv-title {
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.adv-summary {
+  flex: 1;
+  min-width: 0;
+  color: var(--dim);
+  font-size: 11px;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adv-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 2px;
+}
+
+.switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--dim);
+}
+
+.switch-track {
+  position: relative;
+  width: 34px;
+  height: 18px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.switch-track.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--dim);
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.switch-track.on .switch-knob {
+  transform: translateX(16px);
+  background: var(--on-accent);
+}
+
+.switch-label {
+  font-size: 12px;
+}
+
 .h-row {
   display: flex;
   align-items: center;
@@ -742,9 +971,8 @@ function close(): void {
   flex-shrink: 0;
 }
 
-/* 抽屉内的输入框统一 30px 高、6px 圆角,聚焦时描边加光晕 */
+/* 抽屉内的输入框统一 30px 高、6px 圆角,聚焦时描边加光晕(下拉由 SelectMenu 自带同款样式) */
 .editor input,
-.editor select,
 .editor .mini {
   height: 30px;
   border-radius: 6px;
@@ -756,8 +984,7 @@ function close(): void {
   flex-shrink: 0;
 }
 
-.editor input:focus,
-.editor select:focus {
+.editor input:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px var(--accent-soft);
 }

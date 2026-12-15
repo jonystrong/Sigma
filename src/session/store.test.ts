@@ -1,11 +1,11 @@
 import type { AgentMessage } from '../core/types'
 // @env node
-import { mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { UsageTracker } from '../core/usage'
-import { estimateTokens, listSessions, loadSessionFile, saveSession, searchSessions } from './store'
+import { estimateTokens, groupSessionFile, isGroupSessionFile, listSessions, loadSessionFile, migrateSessionsToGroups, removeSessionById, saveSession, saveSessionToGroup, searchSessions } from './store'
 import { createSession } from './types'
 
 function sampleMessages(): AgentMessage[] {
@@ -201,6 +201,91 @@ describe('sessionStore', () => {
     // 工具名同样可检索
     expect((await searchSessions('FSRead', dir)).length).toBe(1)
     expect(await searchSessions('   ', dir)).toEqual([])
+  })
+})
+
+describe('groupSessions', () => {
+  it('saves into <cwd>/.sigma/<sessionId>/ and lists both locations', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-group-sess-'))
+    const group = await mkdtemp(join(tmpdir(), 'sigma-group-root-'))
+    const local = createSession(group)
+    local.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '组目录会话' },
+        ],
+      },
+    ]
+    const path = await saveSessionToGroup(local, group)
+    expect(path).toBe(groupSessionFile(group, local.id))
+    expect(isGroupSessionFile(path)).toBe(true)
+
+    const global = createSession(group)
+    await saveSession(global, dir)
+
+    const summaries = await listSessions(dir, [group])
+    expect(summaries.map(s => s.id).sort()).toEqual([global.id, local.id].sort())
+    expect(summaries.find(s => s.id === local.id)?.file).toBe(path)
+    expect((await loadSessionFile(path)).messages[0]?.content[0]).toMatchObject({ text: '组目录会话' })
+  })
+
+  it('migrates existing sessions into their group and keeps the source when cwd is the sessions dir', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-group-migrate-'))
+    const group = await mkdtemp(join(tmpdir(), 'sigma-group-root-'))
+    const old = createSession(group)
+    old.messages = sampleMessages()
+    await saveSession(old, dir)
+    const samePlace = createSession(dir)
+    await saveSession(samePlace, dir)
+
+    const result = await migrateSessionsToGroups(dir)
+    expect(result.moved).toBe(1)
+    expect(result.cwds).toEqual([group])
+    expect(result.failures).toEqual([])
+    expect(await readFile(groupSessionFile(group, old.id), 'utf8')).toContain(old.id)
+    expect(await readFile(join(dir, `${old.id}.json`), 'utf8').catch(() => null)).toBeNull()
+    // cwd 就是默认目录本身:不迁移,避免把会话写进存储目录内部
+    expect(await stat(join(dir, `${samePlace.id}.json`)).catch(() => null)).not.toBeNull()
+  })
+
+  it('searches and removes across the default dir and group dirs', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-group-search-'))
+    const group = await mkdtemp(join(tmpdir(), 'sigma-group-root-'))
+    const local = createSession(group)
+    local.title = '组目录'
+    local.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '只有组目录里有这个关键词:储能PCS' },
+        ],
+      },
+    ]
+    await saveSessionToGroup(local, group)
+
+    const hits = await searchSessions('储能PCS', dir, 40, [group])
+    expect(hits).toHaveLength(1)
+    expect(hits[0]?.sessionId).toBe(local.id)
+
+    expect(await removeSessionById(local.id, dir, [group])).toBe(true)
+    expect(await stat(groupSessionFile(group, local.id)).catch(() => null)).toBeNull()
+    expect(await stat(join(group, '.sigma', local.id)).catch(() => null)).toBeNull()
+    expect(await searchSessions('储能PCS', dir, 40, [group])).toEqual([])
+    expect(await removeSessionById(local.id, dir, [group])).toBe(false)
+  })
+
+  it('dedupes the same session id present in both locations', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-group-dup-'))
+    const group = await mkdtemp(join(tmpdir(), 'sigma-group-root-'))
+    const session = createSession(group)
+    await saveSession(session, dir)
+    await saveSessionToGroup(session, group)
+
+    const summaries = await listSessions(dir, [group])
+    expect(summaries).toHaveLength(1)
+    expect(summaries[0]?.id).toBe(session.id)
+    expect(await searchSessions('无命中', dir, 40, [group])).toEqual([])
   })
 })
 

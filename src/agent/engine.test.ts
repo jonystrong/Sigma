@@ -3,13 +3,16 @@ import type { MockTurn } from '../model/mock'
 import type { ModelClient } from '../model/types'
 import type { ToolSpec } from '../tools/types'
 import type { EngineEvent } from './types'
+import { Buffer } from 'node:buffer'
 // @env node
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { MockModelClient } from '../model/mock'
+import { groupSessionFile, saveSession } from '../session/store'
+import { createSession } from '../session/types'
 import { defineTool } from '../tools/registry'
 import { writeFileTool } from '../tools/write-file'
 import { createAgentEngine } from './engine'
@@ -482,9 +485,16 @@ describe('agentEngine', () => {
     const otherDir = await mkdtemp(join(tmpdir(), 'sigma-engine-group-'))
     await engine.newSession(otherDir)
     expect(engine.snapshot().cwd).toBe(otherDir)
+    // 主进程文件浏览/终端读取 engine.cwd,必须随活动会话目录动态变化
+    expect(engine.cwd).toBe(otherDir)
     const grouped = await engine.listSessions()
     expect(grouped.find(s => s.id === engine.snapshot().sessionId)?.cwd).toBe(otherDir)
     expect(grouped.find(s => s.id === firstId)?.cwd).toBe(dir)
+
+    // 切回旧会话目录后 engine.cwd 也要跟着回退
+    await engine.resumeSession(firstId)
+    expect(engine.cwd).toBe(dir)
+    expect(engine.snapshot().cwd).toBe(dir)
   })
 
   it('switching sessions does not abort the in-flight turn and keeps events scoped by session', async () => {
@@ -764,6 +774,69 @@ describe('agentEngine model profiles', () => {
 
     const ids = await engine.fetchProviderModels({ baseURL, apiKey: 'k' })
     expect(ids).toEqual(['m1', 'm2'])
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  })
+
+  it('persists advanced options and applies fullURL / authField to model list requests', async () => {
+    const { createServer } = await import('node:http')
+    let seenPath = ''
+    let seenAuth = ''
+    let seenXKey = ''
+    const server = createServer((req, res) => {
+      seenPath = req.url ?? ''
+      seenAuth = String(req.headers.authorization ?? '')
+      seenXKey = String(req.headers['x-api-key'] ?? '')
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        data: [
+          { id: 'm1' },
+        ],
+      }))
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseURL = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`
+
+    const dir = await mkdtemp(join(tmpdir(), 'sigma-engine-'))
+    const configPath = join(dir, 'config.json')
+    const engine = await createAgentEngine({
+      cwd: dir,
+      sessionsDir: dir,
+      configPath,
+      credentialsPath: join(dir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    await engine.saveModelProfile({
+      id: 'adv',
+      name: '高级入口',
+      apiKey: 'tok-adv',
+      baseURL: `${baseURL}/v1/v1/messages`,
+      models: ['m1'],
+      aliases: {},
+      upstreamFormat: 'openai-chat',
+      fullURL: true,
+      authField: 'API_KEY',
+    })
+    await engine.activateModelProfile('adv', 'm1')
+    const saved = engine.listModelProfiles().profiles[0]
+    expect(saved?.upstreamFormat).toBe('openai-chat')
+    expect(saved?.fullURL).toBe(true)
+    expect(saved?.authField).toBe('API_KEY')
+    const raw = JSON.parse(await readFile(configPath, 'utf8'))
+    expect(raw.providers[0]).toMatchObject({ upstreamFormat: 'openai-chat', fullURL: true, authField: 'API_KEY' })
+
+    const ids = await engine.fetchProviderModels({
+      baseURL: `${baseURL}/v1/v1/messages`,
+      apiKey: 'tok-adv',
+      fullURL: true,
+      authField: 'API_KEY',
+    })
+    expect(ids).toEqual(['m1'])
+    expect(seenPath).toBe('/v1/v1/messages')
+    expect(seenAuth).toBe('')
+    expect(seenXKey).toBe('tok-adv')
     await new Promise<void>(resolve => server.close(() => resolve()))
   })
 })
@@ -1109,6 +1182,91 @@ describe('agentEngine rewind and fork', () => {
     expect(engine.history().at(-1)?.content[0]).toMatchObject({ text: '第一答' })
   })
 
+  it('rewinding a fork rolls back every change in its conversation window, not only its own session records', async () => {
+    const { engine, dir } = await makeEngine(
+      [
+        {
+          toolUses: [
+            {
+              id: 'w1',
+              name: 'write_file',
+              input: { path: 'created.txt', content: 'one' },
+            },
+          ],
+        },
+        { text: '第一答' },
+        {
+          toolUses: [
+            {
+              id: 'w2',
+              name: 'write_file',
+              input: { path: 'created.txt', content: 'two' },
+            },
+            {
+              id: 'w3',
+              name: 'write_file',
+              input: { path: 'other.txt', content: 'new-file' },
+            },
+          ],
+        },
+        { text: '第二答' },
+        {
+          toolUse: {
+            id: 'w4',
+            name: 'write_file',
+            input: { path: 'created.txt', content: 'three' },
+          },
+        },
+        { text: '第三答' },
+      ],
+      [writeFileTool],
+    )
+    await engine.sendMessage('第一问')
+    await engine.sendMessage('第二问')
+    const sourceId = engine.snapshot().sessionId
+
+    // 从第 2 轮签出分支:窗口内包含第 2 轮对 created.txt 的修改与 other.txt 的新建
+    await engine.forkFromTurn(2)
+    const forkId = engine.snapshot().sessionId
+    expect(forkId).not.toBe(sourceId)
+    const inherited = await engine.listFileChanges()
+    const pathOf = (item: { path: string }): string => basename(item.path)
+    expect(inherited.map(pathOf).sort()).toEqual(['created.txt', 'other.txt'])
+    expect(inherited.find(item => pathOf(item) === 'created.txt')).toMatchObject({
+      toolUseId: 'w2',
+      before: 'one',
+      after: 'two',
+      status: 'modified',
+    })
+    expect(inherited.find(item => pathOf(item) === 'other.txt')).toMatchObject({
+      toolUseId: 'w3',
+      before: '',
+      after: 'new-file',
+      status: 'created',
+    })
+
+    // 分支内继续修改 created.txt
+    await engine.sendMessage('第三问')
+    expect(await engine.listFileChanges()).toHaveLength(2)
+
+    await engine.rewindToTurn(1)
+
+    // 回滚整个会话窗口:窗口内对 created.txt 的修改恢复为窗口开始前(第 1 轮之后)的内容,
+    // 窗口内新建的 other.txt 被删除;而不是只回滚签出之后 w4 的改动
+    expect(await readFile(join(dir, 'created.txt'), 'utf8').catch(() => null)).toBe('one')
+    expect(await readFile(join(dir, 'other.txt'), 'utf8').catch(() => null)).toBeNull()
+    // 源会话与会话窗口之外的记录不受影响
+    const sessions = await engine.listSessions()
+    expect(sessions.some(item => item.id === sourceId)).toBe(true)
+    expect(sessions.some(item => item.id === forkId)).toBe(false)
+    const sourceChanges = await engine.listFileChanges(sourceId)
+    expect(sourceChanges.map(pathOf).sort()).toEqual(['created.txt', 'other.txt'])
+    expect(sourceChanges.find(item => pathOf(item) === 'created.txt')).toMatchObject({
+      before: '',
+      status: 'created',
+    })
+  })
+
   it('restart restores the latest session with content, keeping its change records', async () => {
     const writer = defineTool({
       name: 'writer',
@@ -1167,5 +1325,273 @@ describe('agentEngine rewind and fork', () => {
     expect(records).toHaveLength(1)
     expect(records[0]?.path).toBe('a.txt')
     expect(records[0]?.sessionId).toBe(firstId)
+  })
+})
+
+describe('agentEngine group session storage', () => {
+  it('migrates existing sessions into the group dir, keeps new sessions in the default dir', async () => {
+    const sessionsDir = await mkdtemp(join(tmpdir(), 'sigma-engine-sessions-'))
+    const group = await mkdtemp(join(tmpdir(), 'sigma-engine-group-'))
+    const configPath = join(sessionsDir, 'config.json')
+    const old = createSession(group)
+    old.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '旧会话内容' },
+        ],
+      },
+    ]
+    await saveSession(old, sessionsDir)
+
+    const engine = await createAgentEngine({
+      cwd: group,
+      sessionsDir,
+      configPath,
+      credentialsPath: join(sessionsDir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+
+    // 已有会话迁到组目录,默认目录不再有它的文件
+    const localFile = groupSessionFile(group, old.id)
+    expect(await readFile(localFile, 'utf8')).toContain('旧会话内容')
+    expect(await readFile(join(sessionsDir, `${old.id}.json`), 'utf8').catch(() => null)).toBeNull()
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { sessionGroups?: string[] }
+    expect(config.sessionGroups).toContain(group)
+
+    // 查询/恢复/搜索都覆盖组目录
+    const listed = await engine.listSessions()
+    expect(listed.find(s => s.id === old.id)?.file).toBe(localFile)
+    expect((await engine.history(old.id))[0]?.content[0]).toMatchObject({ text: '旧会话内容' })
+    expect((await engine.searchSessions('旧会话内容'))[0]?.sessionId).toBe(old.id)
+    await engine.resumeSession(old.id)
+    expect(engine.snapshot().sessionId).toBe(old.id)
+
+    // 新建会话落回默认目录
+    await engine.newSession()
+    const freshId = engine.snapshot().sessionId
+    expect(await readFile(join(sessionsDir, `${freshId}.json`), 'utf8').catch(() => null)).not.toBeNull()
+    expect(await readFile(groupSessionFile(group, freshId), 'utf8').catch(() => null)).toBeNull()
+
+    // 删除组目录会话时连同 .sigma/<sessionId>/ 一起清掉
+    await engine.removeSession(old.id)
+    expect(await readFile(localFile, 'utf8').catch(() => null)).toBeNull()
+    expect((await engine.listSessions()).some(s => s.id === old.id)).toBe(false)
+  })
+
+  it('moves a group session file when its working directory changes', async () => {
+    const sessionsDir = await mkdtemp(join(tmpdir(), 'sigma-engine-sessions-'))
+    const groupA = await mkdtemp(join(tmpdir(), 'sigma-engine-group-'))
+    const groupB = await mkdtemp(join(tmpdir(), 'sigma-engine-group-'))
+    const old = createSession(groupA)
+    old.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '跟随分组搬家' },
+        ],
+      },
+    ]
+    await saveSession(old, sessionsDir)
+
+    const engine = await createAgentEngine({
+      cwd: groupA,
+      sessionsDir,
+      configPath: join(sessionsDir, 'config.json'),
+      credentialsPath: join(sessionsDir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+    expect(engine.snapshot().sessionId).toBe(old.id)
+
+    await engine.setWorkingDirectory(groupB)
+    expect(await readFile(groupSessionFile(groupB, old.id), 'utf8')).toContain('跟随分组搬家')
+    expect(await readFile(groupSessionFile(groupA, old.id), 'utf8').catch(() => null)).toBeNull()
+    expect((await engine.listSessions()).find(s => s.id === old.id)?.cwd).toBe(groupB)
+  })
+})
+
+describe('agentEngine session attachments', () => {
+  async function sessionInGroup(dirName: string) {
+    const sessionsDir = await mkdtemp(join(tmpdir(), `${dirName}-sessions-`))
+    const group = await mkdtemp(join(tmpdir(), `${dirName}-group-`))
+    const session = createSession(group)
+    session.messages = [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: '旧会话内容' },
+        ],
+      },
+    ]
+    await saveSession(session, sessionsDir)
+    const engine = await createAgentEngine({
+      cwd: group,
+      sessionsDir,
+      configPath: join(sessionsDir, 'config.json'),
+      credentialsPath: join(sessionsDir, 'credentials.json'),
+      modelClient: new MockModelClient([]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+    return { engine, sessionsDir, group, session }
+  }
+
+  it('saves pasted files next to the session record and removes the cache with the session', async () => {
+    const { engine, sessionsDir, group, session } = await sessionInGroup('sigma-attach')
+    const png = Buffer.from('89504e470d0a1a0a', 'hex').toString('base64')
+    const image = await engine.saveAttachment({ name: '截图.png', mimeType: 'image/png', data: png })
+    expect(image.path.startsWith(join(group, '.sigma', session.id, 'attachments'))).toBe(true)
+    expect(image.isImage).toBe(true)
+    expect(image.binary).toBe(true)
+    expect(image.preview).toContain('data:image/png;base64,')
+    expect(await stat(image.path).catch(() => null)).not.toBeNull()
+
+    const text = await engine.saveAttachment({
+      name: 'note.md',
+      mimeType: 'text/markdown',
+      data: Buffer.from('# 标题').toString('base64'),
+    })
+    expect(text.binary).toBe(false)
+    expect(text.content).toBe('# 标题')
+
+    await expect(engine.removeAttachment(join(sessionsDir, 'not-an-attachment.txt'))).rejects.toThrow(/不是会话附件缓存/)
+    await engine.removeAttachment(text.path)
+    expect(await stat(text.path).catch(() => null)).toBeNull()
+
+    await engine.removeSession(session.id)
+    expect(await stat(image.path).catch(() => null)).toBeNull()
+    expect((await engine.listSessions()).some(s => s.id === session.id)).toBe(false)
+  })
+
+  it('moves the attachment cache when the working directory changes', async () => {
+    const { engine, group, session } = await sessionInGroup('sigma-attach-move')
+    const groupB = await mkdtemp(join(tmpdir(), 'sigma-attach-move-group-'))
+    const saved = await engine.saveAttachment({
+      name: 'a.txt',
+      mimeType: 'text/plain',
+      data: Buffer.from('内容').toString('base64'),
+    })
+    expect(saved.path).toContain(join(group, '.sigma', session.id, 'attachments'))
+
+    await engine.setWorkingDirectory(groupB)
+    expect(await stat(saved.path).catch(() => null)).toBeNull()
+    expect(await readFile(join(groupB, '.sigma', session.id, 'attachments', basename(saved.path)), 'utf8')).toBe('内容')
+  })
+
+  it('cleans attachment cache of a default-dir session on rewind', async () => {
+    const sessionsDir = await mkdtemp(join(tmpdir(), 'sigma-attach-default-'))
+    const engine = await createAgentEngine({
+      cwd: sessionsDir,
+      sessionsDir,
+      configPath: join(sessionsDir, 'config.json'),
+      credentialsPath: join(sessionsDir, 'credentials.json'),
+      modelClient: new MockModelClient([
+        { text: 'ok' },
+      ]),
+      toolSpecs: [],
+      deferredToolSpecs: [],
+    })
+    // 先跑一轮,让会话文件与轮次都落盘
+    await engine.sendMessage('你好')
+    const id = engine.snapshot().sessionId
+    const saved = await engine.saveAttachment({
+      name: 'p.png',
+      mimeType: 'image/png',
+      data: Buffer.from('89504e47', 'hex').toString('base64'),
+    })
+    expect(saved.path).toContain(join(sessionsDir, id, 'attachments'))
+    expect(await stat(saved.path).catch(() => null)).not.toBeNull()
+
+    await engine.rewindToTurn(1)
+    expect(await stat(join(sessionsDir, `${id}.json`)).catch(() => null)).toBeNull()
+    expect(await stat(saved.path).catch(() => null)).toBeNull()
+  })
+})
+
+describe('agentEngine provider-aware model switching', () => {
+  it('activates the owning provider when switching to one of its models', async () => {
+    const { engine, dir, events } = await makeEngine([])
+    await engine.saveModelProfile({
+      id: 'gw-a',
+      name: '网关A',
+      apiKey: 'tok-a',
+      baseURL: 'https://a.example.com/api/anthropic',
+      models: ['model-a'],
+      aliases: {},
+    })
+    await engine.saveModelProfile({
+      id: 'gw-b',
+      name: '网关B',
+      apiKey: 'tok-b',
+      baseURL: 'https://b.example.com/api/anthropic',
+      models: ['model-b'],
+      aliases: { 'model-b': '模型B别名' },
+    })
+
+    await engine.switchModel('model-a')
+    expect(engine.listModelProfiles().activeProfileId).toBe('gw-a')
+    expect(engine.snapshot().model).toBe('model-a')
+
+    await engine.switchModel('model-b')
+    expect(engine.listModelProfiles().activeProfileId).toBe('gw-b')
+    expect(engine.snapshot().model).toBe('model-b')
+    expect(events.some(e => e.type === 'notice' && e.text.includes('入口「网关B」'))).toBe(true)
+
+    const config = JSON.parse(await readFile(join(dir, 'config.json'), 'utf8'))
+    expect(config.activeProviderId).toBe('gw-b')
+    expect(config.model).toBe('model-b')
+    expect(config.models).toContain('model-a')
+    expect(config.models).toContain('model-b')
+
+    // 不属于任何入口的自由模型仍走原来的纯模型切换路径
+    await engine.switchModel('free-model')
+    expect(engine.listModelProfiles().activeProfileId).toBe('gw-b')
+    expect(engine.snapshot().model).toBe('free-model')
+  })
+
+  it('emits a choice request and feeds the user decision back to the model', async () => {
+    const { engine, events, waitFor } = await makeEngine([
+      {
+        toolUse: {
+          id: 'c1',
+          name: 'ask_user',
+          input: {
+            question: '选哪个方案?',
+            options: [
+              { id: 'a', label: '方案 A' },
+              { id: 'b', label: '方案 B', recommended: true },
+            ],
+          },
+        },
+      },
+      { text: '按你选的继续' },
+    ])
+
+    const sending = engine.sendMessage('有两种方案')
+    const picked = await waitFor(event => event.type === 'choice-request')
+    if (picked.type !== 'choice-request')
+      throw new Error('unreachable')
+    expect(picked.request.options[0]).toMatchObject({ id: 'b', recommended: true })
+
+    engine.resolveChoice(picked.requestId, { kind: 'option', optionId: 'b' })
+    const result = await sending
+
+    expect(result.ok).toBe(true)
+    const toolResultEvent = events.find((event) => {
+      return event.type === 'agent-event'
+        && event.event.type === 'tool_result'
+        && event.event.toolUseId === 'c1'
+    })
+    if (!toolResultEvent || toolResultEvent.type !== 'agent-event' || toolResultEvent.event.type !== 'tool_result')
+      throw new Error('unreachable')
+    expect(toolResultEvent.event.isError).toBe(false)
+    expect(JSON.parse(toolResultEvent.event.preview ?? '{}')).toMatchObject({
+      status: 'chosen',
+      optionId: 'b',
+    })
   })
 })

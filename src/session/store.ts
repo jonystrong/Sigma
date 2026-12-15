@@ -1,8 +1,8 @@
 import type { AgentMessage } from '../core/types'
 import type { Session } from './types'
-import { readdir, readFile, stat, unlink } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 // @env node
 import { z } from 'zod'
 import { atomicWriteFile } from '../fs/atomic'
@@ -57,15 +57,78 @@ export function defaultSessionsDir(): string {
   return join(homedir(), '.sigma', 'sessions')
 }
 
+/** 组目录内的会话文件名:每个会话独占一个 <cwd>/.sigma/<sessionId>/ 目录 */
+const GROUP_SESSION_FILE = 'session.json'
+
+function groupSessionDir(cwd: string, sessionId: string): string {
+  return join(cwd, '.sigma', sessionId)
+}
+
+export function groupSessionFile(cwd: string, sessionId: string): string {
+  return join(groupSessionDir(cwd, sessionId), GROUP_SESSION_FILE)
+}
+
+/** 文件是否位于组目录的会话子目录内 */
+export function isGroupSessionFile(path: string): boolean {
+  return basename(path) === GROUP_SESSION_FILE
+    && basename(dirname(dirname(path))) === '.sigma'
+}
+
 function sessionFileName(session: Session): string {
   return `${session.id}.json`
 }
 
+/** 会话文件的兜底 id:全局目录取文件名,组目录取 <sessionId> 子目录名 */
+function fallbackIdOf(file: string): string {
+  return isGroupSessionFile(file)
+    ? basename(dirname(file))
+    : basename(file, '.json')
+}
+
+/**
+ * 汇总两处会话文件:默认目录的 <id>.json + 已注册组目录下 .sigma/<id>/session.json。
+ * 组目录来自 config.json 的 sessionGroups(由引擎维护),重复路径去掉。
+ */
+async function sessionFilesOf(dir: string, groupDirs: string[] = []): Promise<string[]> {
+  const files: string[] = []
+  const seen = new Set<string>()
+  const add = (file: string): void => {
+    const key = resolve(file)
+    if (!seen.has(key)) {
+      seen.add(key)
+      files.push(file)
+    }
+  }
+  for (const entry of await readdir(dir).catch(() => [] as string[])) {
+    if (entry.endsWith('.json'))
+      add(join(dir, entry))
+  }
+  for (const cwd of groupDirs) {
+    const root = join(cwd, '.sigma')
+    const entries = await readdir(root, { withFileTypes: true }).catch(() => [])
+    for (const entry of entries) {
+      if (entry.isDirectory())
+        add(join(root, entry.name, GROUP_SESSION_FILE))
+    }
+  }
+  return files
+}
+
+/** 原子写(tmp+rename,Windows 占用退避/copy 兜底);崩溃不留半个文件 */
+export async function saveSessionAt(session: Session, path: string): Promise<string> {
+  await mkdir(dirname(path), { recursive: true })
+  await atomicWriteFile(path, JSON.stringify({ ...session, version: 1 }, null, 2))
+  return path
+}
+
+/** 把会话写入组目录(每个会话一个目录),返回实际文件路径 */
+export async function saveSessionToGroup(session: Session, cwd: string): Promise<string> {
+  return saveSessionAt(session, groupSessionFile(cwd, session.id))
+}
+
 /** 原子写(tmp+rename,Windows 占用退避/copy 兜底);崩溃不留半个文件 */
 export async function saveSession(session: Session, dir = defaultSessionsDir()): Promise<string> {
-  const target = join(dir, sessionFileName(session))
-  await atomicWriteFile(target, JSON.stringify({ ...session, version: 1 }, null, 2))
-  return target
+  return saveSessionAt(session, join(dir, sessionFileName(session)))
 }
 
 /**
@@ -115,57 +178,57 @@ export interface SessionSummary {
   modifiedAt: number
 }
 
-/** 列出会话(按最近活动排序)。损坏文件跳过并如实标注,不影响其余列表 */
-export async function listSessions(dir = defaultSessionsDir()): Promise<SessionSummary[]> {
-  let entries: string[]
+/** 读取单个会话文件的概要;损坏文件标注为跳过,不阻塞其余列表 */
+async function readSessionSummary(file: string, modifiedAt: number): Promise<SessionSummary> {
   try {
-    entries = await readdir(dir)
+    const raw = JSON.parse(await readFile(file, 'utf8')) as Partial<Session>
+    const firstUser = (raw.messages ?? []).find(m => m.role === 'user')
+    const firstText = firstUser?.content.find(b => b.type === 'text')
+    return {
+      file,
+      id: raw.id ?? fallbackIdOf(file),
+      createdAt: raw.createdAt ?? '',
+      ...(raw.cwd
+        ? { cwd: raw.cwd }
+        : {}),
+      ...(raw.title
+        ? { title: raw.title }
+        : {}),
+      messageCount: raw.messages?.length ?? 0,
+      preview: firstText && firstText.type === 'text'
+        ? firstText.text.slice(0, 60)
+        : '(无文本)',
+      modifiedAt,
+    }
   }
   catch {
-    return []
+    return {
+      file,
+      id: fallbackIdOf(file),
+      createdAt: '',
+      messageCount: -1,
+      preview: '(损坏文件,已跳过)',
+      modifiedAt,
+    }
   }
+}
 
-  const summaries: SessionSummary[] = []
-  for (const entry of entries) {
-    if (!entry.endsWith('.json'))
-      continue
-    const file = join(dir, entry)
+/** 列出会话(按最近活动排序)。默认目录与已注册组目录一起扫;损坏文件跳过并如实标注 */
+export async function listSessions(dir = defaultSessionsDir(), groupDirs: string[] = []): Promise<SessionSummary[]> {
+  const byId = new Map<string, SessionSummary>()
+  for (const file of await sessionFilesOf(dir, groupDirs)) {
     const info = await stat(file).catch(() => null)
     if (!info)
       continue
-    try {
-      const raw = JSON.parse(await readFile(file, 'utf8')) as Partial<Session>
-      const firstUser = (raw.messages ?? []).find(m => m.role === 'user')
-      const firstText = firstUser?.content.find(b => b.type === 'text')
-      summaries.push({
-        file,
-        id: raw.id ?? entry,
-        createdAt: raw.createdAt ?? '',
-        ...(raw.cwd
-          ? { cwd: raw.cwd }
-          : {}),
-        ...(raw.title
-          ? { title: raw.title }
-          : {}),
-        messageCount: raw.messages?.length ?? 0,
-        preview: firstText && firstText.type === 'text'
-          ? firstText.text.slice(0, 60)
-          : '(无文本)',
-        modifiedAt: info.mtimeMs,
-      })
-    }
-    catch {
-      summaries.push({
-        file,
-        id: entry,
-        createdAt: '',
-        messageCount: -1,
-        preview: '(损坏文件,已跳过)',
-        modifiedAt: info.mtimeMs,
-      })
-    }
+    const summary = await readSessionSummary(file, info.mtimeMs)
+    // 同一 id 在两处都有文件(迁移残留)时取较新的一份
+    const prev = byId.get(summary.id)
+    if (!prev || prev.modifiedAt < summary.modifiedAt)
+      byId.set(summary.id, summary)
   }
-  return summaries.sort((a, b) => b.modifiedAt - a.modifiedAt)
+  return [
+    ...byId.values(),
+  ].sort((a, b) => b.modifiedAt - a.modifiedAt)
 }
 
 /** 跨会话检索命中:片段含前后文,便于在结果列表里直接看出上下文 */
@@ -242,33 +305,33 @@ function hitsInSession(
  * 跨会话全文检索(不区分大小写):每个会话最多 3 条命中,总条数受 limit 约束。
  * 损坏文件跳过,不阻塞其余结果。
  */
-export async function searchSessions(query: string, dir = defaultSessionsDir(), limit = 40): Promise<SessionSearchHit[]> {
+export async function searchSessions(
+  query: string,
+  dir = defaultSessionsDir(),
+  limit = 40,
+  groupDirs: string[] = [],
+): Promise<SessionSearchHit[]> {
   const needle = query.trim().toLowerCase()
   if (!needle)
     return []
 
-  let entries: string[]
-  try {
-    entries = await readdir(dir)
-  }
-  catch {
-    return []
-  }
-
   const hits: SessionSearchHit[] = []
-  for (const entry of entries) {
+  const seen = new Set<string>()
+  for (const file of await sessionFilesOf(dir, groupDirs)) {
     if (hits.length >= limit)
       break
-    if (!entry.endsWith('.json'))
-      continue
     let raw: Partial<Session>
     try {
-      raw = JSON.parse(await readFile(join(dir, entry), 'utf8')) as Partial<Session>
+      raw = JSON.parse(await readFile(file, 'utf8')) as Partial<Session>
     }
     catch {
       continue
     }
-    hits.push(...hitsInSession(raw, entry.slice(0, -5), needle, 3))
+    const id = raw.id ?? fallbackIdOf(file)
+    if (seen.has(id))
+      continue
+    seen.add(id)
+    hits.push(...hitsInSession(raw, id, needle, 3))
   }
   return hits.slice(0, limit)
 }
@@ -296,12 +359,80 @@ export function estimateTokens(messages: AgentMessage[]): number {
   return Math.ceil(chars / 4)
 }
 
-/** 按 id 删除会话文件;找不到返回 false */
-export async function removeSessionById(id: string, dir = defaultSessionsDir()): Promise<boolean> {
-  const sessions = await listSessions(dir)
-  const target = sessions.find(s => s.id === id)
-  if (!target)
-    return false
-  await unlink(target.file)
-  return true
+/** 按 id 删除会话文件:默认目录与组目录一起查,命中全部删掉;找不到返回 false */
+export async function removeSessionById(
+  id: string,
+  dir = defaultSessionsDir(),
+  groupDirs: string[] = [],
+): Promise<boolean> {
+  let removed = false
+  for (const file of await sessionFilesOf(dir, groupDirs)) {
+    let raw: Partial<Session>
+    try {
+      raw = JSON.parse(await readFile(file, 'utf8')) as Partial<Session>
+    }
+    catch {
+      // 损坏文件无法确认归属,按兜底 id 判断
+      raw = {}
+    }
+    if ((raw.id ?? fallbackIdOf(file)) !== id)
+      continue
+    await unlink(file).catch(() => {})
+    removed = true
+    // 组目录里删掉 <cwd>/.sigma/<sessionId>/ 整个会话目录(含附件缓存)
+    if (isGroupSessionFile(file))
+      await rm(dirname(file), { recursive: true, force: true }).catch(() => {})
+    // 默认目录里的会话缓存是 sessions/<sessionId>/(与 <id>.json 同名目录)
+    else
+      await rm(join(dir, id), { recursive: true, force: true }).catch(() => {})
+  }
+  return removed
+}
+
+/**
+ * 把默认目录里已有(带 cwd)的会话迁移到各自组目录的 .sigma/<sessionId>/ 下。
+ * 先写目标再删源文件,任一步失败都保留原文件;cwd 无效或就是默认目录本身时跳过。
+ * 返回成功迁移涉及的组目录,调用方负责注册到 config.json。
+ */
+export async function migrateSessionsToGroups(dir: string): Promise<{ cwds: string[], moved: number, failures: string[] }> {
+  const roots = new Set<string>()
+  const failures: string[] = []
+  let moved = 0
+  const entries = await readdir(dir).catch(() => [] as string[])
+  for (const entry of entries) {
+    if (!entry.endsWith('.json'))
+      continue
+    const source = join(dir, entry)
+    let raw: Partial<Session>
+    try {
+      raw = JSON.parse(await readFile(source, 'utf8')) as Partial<Session>
+    }
+    catch {
+      continue
+    }
+    const cwd = raw.cwd
+    const id = raw.id ?? basename(entry, '.json')
+    if (!cwd || !id || resolve(cwd) === resolve(dir))
+      continue
+    const info = await stat(cwd).catch(() => null)
+    if (!info?.isDirectory())
+      continue
+    const target = groupSessionFile(cwd, id)
+    try {
+      await mkdir(dirname(target), { recursive: true })
+      await atomicWriteFile(target, JSON.stringify(raw, null, 2))
+      await unlink(source)
+    }
+    catch (err) {
+      await unlink(target).catch(() => {})
+      failures.push(`${entry}: ${err instanceof Error
+        ? err.message
+        : String(err)}`)
+      continue
+    }
+    roots.add(resolve(cwd))
+    moved++
+  }
+  const cwds = [...roots]
+  return { cwds, moved, failures }
 }

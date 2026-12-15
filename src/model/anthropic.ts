@@ -10,6 +10,10 @@ export interface AnthropicClientConfig {
   authToken?: string
   /** 模型网关地址 */
   baseURL?: string
+  /** 完整 URL:baseURL 直接作为请求地址,路由原样使用、不再拼接 /v1/messages */
+  fullURL?: boolean
+  /** 认证字段:API_KEY 用 x-api-key,其余(AUTH_TOKEN)用 Bearer */
+  authField?: 'AUTH_TOKEN' | 'API_KEY'
   maxRetries?: number
 }
 
@@ -25,6 +29,10 @@ const DEFAULT_EFFORT = 'high'
  */
 export class AnthropicClient implements ModelClient {
   private client: Anthropic
+  /** 完整请求地址;非空时覆盖 SDK 默认的 /v1/messages 路径 */
+  private fullURL: string
+  /** 逐请求覆盖的认证头:API_KEY 时清掉 Bearer、改用 x-api-key */
+  private authHeaders: Record<string, string | null>
 
   constructor(config: AnthropicClientConfig = {}) {
     this.client = new Anthropic({
@@ -41,6 +49,12 @@ export class AnthropicClient implements ModelClient {
         ? { maxRetries: config.maxRetries }
         : {}),
     })
+    this.fullURL = config.fullURL && config.baseURL
+      ? config.baseURL
+      : ''
+    this.authHeaders = config.authField === 'API_KEY'
+      ? { 'authorization': null, 'x-api-key': config.apiKey ?? '' }
+      : {}
   }
 
   async* stream(req: ModelRequest): AsyncIterable<AgentEvent> {
@@ -62,7 +76,15 @@ export class AnthropicClient implements ModelClient {
       thinking: { type: 'adaptive', display: 'summarized' },
       output_config: { effort: DEFAULT_EFFORT },
       cache_control: { type: 'ephemeral' },
-    }, { signal: req.signal })
+    }, {
+      ...(this.fullURL
+        ? { path: this.fullURL }
+        : {}),
+      ...(Object.keys(this.authHeaders).length > 0
+        ? { headers: this.authHeaders }
+        : {}),
+      signal: req.signal,
+    })
 
     for await (const chunk of stream) {
       if (chunk.type === 'content_block_delta') {

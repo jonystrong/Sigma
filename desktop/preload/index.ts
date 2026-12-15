@@ -22,7 +22,7 @@ const bridge = {
   removeModelProfile: (id: string): Promise<void> => ipcRenderer.invoke('sigma:remove-model-profile', id),
   activateModelProfile: (id: string, modelId?: string): Promise<void> =>
     ipcRenderer.invoke('sigma:activate-model-profile', id, modelId),
-  fetchProviderModels: (input: { baseURL: string, apiKey: string }): Promise<unknown> =>
+  fetchProviderModels: (input: { baseURL: string, apiKey: string, fullURL?: boolean, authField?: string }): Promise<unknown> =>
     ipcRenderer.invoke('sigma:fetch-provider-models', input),
   setFallbackModel: (id: string): Promise<void> => ipcRenderer.invoke('sigma:set-fallback-model', id),
   windowControl: (action: 'minimize' | 'toggle-maximize' | 'close'): void =>
@@ -48,6 +48,9 @@ const bridge = {
   openBrowserPreview: (url?: string): Promise<unknown> => ipcRenderer.invoke('sigma:open-browser-preview', url),
   resolveBrowserPreview: (url?: string): Promise<unknown> => ipcRenderer.invoke('sigma:resolve-browser-preview', url),
   readFileContent: (path: string): Promise<unknown> => ipcRenderer.invoke('sigma:read-file', path),
+  saveAttachment: (input: { name: string, mimeType: string, data: string }): Promise<unknown> =>
+    ipcRenderer.invoke('sigma:save-attachment', input),
+  removeAttachment: (path: string): Promise<void> => ipcRenderer.invoke('sigma:remove-attachment', path),
   getModels: (): Promise<unknown> => ipcRenderer.invoke('sigma:get-models'),
   addModel: (id: string): Promise<void> => ipcRenderer.invoke('sigma:add-model', id),
   removeModel: (id: string): Promise<void> => ipcRenderer.invoke('sigma:remove-model', id),
@@ -56,6 +59,8 @@ const bridge = {
     ipcRenderer.invoke('sigma:save-credentials', input),
   resolvePermission: (requestId: string, allow: boolean): void =>
     void ipcRenderer.invoke('sigma:resolve-permission', requestId, allow),
+  resolveChoice: (requestId: string, decision: unknown): void =>
+    void ipcRenderer.invoke('sigma:resolve-choice', requestId, decision),
   resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number): void =>
     void ipcRenderer.invoke('sigma:resolve-auto-grant', requestId, allow, ttlMinutes),
   persist: (): Promise<void> => ipcRenderer.invoke('sigma:persist'),

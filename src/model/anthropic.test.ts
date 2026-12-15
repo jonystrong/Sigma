@@ -1,6 +1,6 @@
 // @env node
 import type { Buffer } from 'node:buffer'
-import type { Server } from 'node:http'
+import type { IncomingMessage, Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { AgentEvent } from '../core/types'
 import type { ModelRequest } from './types'
@@ -14,8 +14,10 @@ interface RunningServer { baseURL: string, close: () => Promise<void> }
 async function startSseServer(
   events: SseEvent[],
   onRequest?: (body: Record<string, unknown>) => void,
+  onMeta?: (req: IncomingMessage) => void,
 ): Promise<RunningServer> {
   const server: Server = createServer((req, res) => {
+    onMeta?.(req)
     let body = ''
     req.on('data', (chunk: Buffer) => {
       body += chunk.toString('utf8')
@@ -446,6 +448,66 @@ describe('anthropicClient', () => {
     ])
 
     await expect(collect(client.stream(requestOf()))).rejects.toThrow(/refused/)
+  })
+
+  it('uses the full URL as-is without appending /v1/messages', async () => {
+    let seenPath = ''
+    let seenAuth = ''
+    const server = await startSseServer(
+      [
+        { event: 'message_start', data: messageStart },
+        {
+          event: 'message_stop',
+          data: { type: 'message_stop' },
+        },
+      ],
+      undefined,
+      (req) => {
+        seenPath = req.url ?? ''
+        seenAuth = String(req.headers.authorization ?? '')
+      },
+    )
+    servers.push(server)
+    const client = new AnthropicClient({
+      apiKey: 'test-key',
+      baseURL: `${server.baseURL}/v1/v1/messages`,
+      fullURL: true,
+      maxRetries: 0,
+    })
+
+    await collect(client.stream(requestOf()))
+    expect(seenPath).toBe('/v1/v1/messages')
+    expect(seenAuth).toBe('Bearer test-key')
+  })
+
+  it('sends x-api-key instead of Bearer when authField is API_KEY', async () => {
+    let seenXKey = ''
+    let seenAuth = ''
+    const server = await startSseServer(
+      [
+        { event: 'message_start', data: messageStart },
+        {
+          event: 'message_stop',
+          data: { type: 'message_stop' },
+        },
+      ],
+      undefined,
+      (req) => {
+        seenXKey = String(req.headers['x-api-key'] ?? '')
+        seenAuth = String(req.headers.authorization ?? '')
+      },
+    )
+    servers.push(server)
+    const client = new AnthropicClient({
+      apiKey: 'test-key',
+      baseURL: server.baseURL,
+      authField: 'API_KEY',
+      maxRetries: 0,
+    })
+
+    await collect(client.stream(requestOf()))
+    expect(seenXKey).toBe('test-key')
+    expect(seenAuth).toBe('')
   })
 })
 

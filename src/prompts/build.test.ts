@@ -57,5 +57,8 @@ describe('buildSystemPrompt', () => {
     expect(prompt).toContain(`当前目录:${cwd}`)
     expect(prompt).toContain('已加载工具:read_file, bash')
     expect(prompt).toContain('git:')
+    expect(prompt).toContain('ask_user')
+    expect(prompt).toContain('recommended:true')
+    expect(prompt).toContain('「其他」自由输入')
   })
 })

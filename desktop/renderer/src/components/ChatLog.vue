@@ -355,12 +355,13 @@ async function confirmRewind(): Promise<void> {
   if (turn == null || dialogBusy.value)
     return
   dialogBusy.value = true
-  pendingRewind.value = null
+  // 弹窗保持打开并展示 loading,直到回滚与删除完成
   try {
     await rewindTurn(turn)
   }
   finally {
     dialogBusy.value = false
+    pendingRewind.value = null
   }
 }
 
@@ -369,19 +370,23 @@ async function confirmFork(): Promise<void> {
   if (turn == null || dialogBusy.value)
     return
   dialogBusy.value = true
-  pendingFork.value = null
+  // 签出分支要归档并压缩摘要,耗时较长:弹窗保持打开并展示 loading
   try {
     await forkFromTurn(turn)
   }
   finally {
     dialogBusy.value = false
+    pendingFork.value = null
   }
 }
 
 // 会话切换(含分支/撤回)后,弹窗、悬浮预览与过程段展开状态一并作废,并恢复跟随到底部
 watch(() => state.snapshot?.sessionId, () => {
-  pendingRewind.value = null
-  pendingFork.value = null
+  // 操作进行中不关闭弹窗(由 confirm 的 finally 收尾),避免 loading 中途消失
+  if (!dialogBusy.value) {
+    pendingRewind.value = null
+    pendingFork.value = null
+  }
   hoverTurn.value = null
   activeTurn.value = null
   expandedRuns.value = new Set()
@@ -638,13 +643,17 @@ function basenameOf(path: string): string {
               危险操作，不可恢复。
             </p>
             <p>将回滚本次会话中对文件所做的全部修改，并删除本次会话及其变更记录；删除后无法恢复。</p>
+            <div v-if="dialogBusy" class="modal-progress" role="status" aria-live="polite">
+              <span class="modal-spinner" aria-hidden="true" />
+              <span>正在回滚文件修改并删除会话，请稍候…</span>
+            </div>
           </div>
           <div class="modal-actions">
             <button :disabled="dialogBusy" @click="closeDialogs">
               取消
             </button>
             <button class="modal-danger" :disabled="dialogBusy" @click="confirmRewind">
-              确认撤回
+              {{ dialogBusy ? '撤回中…' : '确认撤回' }}
             </button>
           </div>
         </div>
@@ -665,13 +674,17 @@ function basenameOf(path: string): string {
               <li>之前的会话记忆会被压缩为摘要，并截断之前的会话</li>
             </ul>
             <p>原会话保持不变。</p>
+            <div v-if="dialogBusy" class="modal-progress" role="status" aria-live="polite">
+              <span class="modal-spinner" aria-hidden="true" />
+              <span>正在压缩此前的会话记忆并签出分支，请稍候…</span>
+            </div>
           </div>
           <div class="modal-actions">
             <button :disabled="dialogBusy" @click="closeDialogs">
               取消
             </button>
             <button class="modal-primary" :disabled="dialogBusy" @click="confirmFork">
-              签出分支
+              {{ dialogBusy ? '签出中…' : '签出分支' }}
             </button>
           </div>
         </div>
@@ -830,6 +843,36 @@ function basenameOf(path: string): string {
   margin: 4px 0 8px;
   padding-left: 18px;
 }
+.modal-progress {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.modal-spinner {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: modal-spin 0.8s linear infinite;
+}
+@keyframes modal-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.modal-actions button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
 .modal-actions {
   display: flex;
   justify-content: flex-end;
@@ -972,6 +1015,7 @@ function basenameOf(path: string): string {
 .spinner {
   color: var(--dim);
   margin-top: 4px;
+  white-space: pre-wrap;
 }
 
 /* ── 锚点栏:贴对话列最右侧、垂直居中的短横杠列 ─────────────── */

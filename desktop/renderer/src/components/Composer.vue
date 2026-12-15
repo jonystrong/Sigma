@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { HistoryBrowse } from '../input-history'
 import type { PermissionMode } from '../sigma'
+import type { ModelOption } from '../store'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   browseNext,
@@ -16,6 +17,7 @@ import {
 import {
   abort,
   addAttachments,
+  addPastedFiles,
   addWorkingDirectory,
   composerInput,
   modelOptions,
@@ -29,6 +31,7 @@ import {
   statusLine,
   switchModel,
 } from '../store'
+import ChoiceDialog from './ChoiceDialog.vue'
 import GrantDialog from './GrantDialog.vue'
 import PermissionDialog from './PermissionDialog.vue'
 
@@ -104,9 +107,9 @@ function execCommand(raw: string): void {
   void runCommand(raw)
 }
 
-function pickModel(id: string): void {
+function pickModel(option: ModelOption): void {
   openMenu.value = null
-  void switchModel(id)
+  void switchModel(option)
 }
 
 function pickMode(mode: PermissionMode): void {
@@ -117,6 +120,37 @@ function pickMode(mode: PermissionMode): void {
 function uploadFiles(): void {
   openMenu.value = null
   void addAttachments()
+}
+
+/**
+ * 直接粘贴剪贴板里的图片/文件(截图、资源管理器复制的文件等),
+ * 交给 store 保存到当前会话附件目录并挂成待发送附件。
+ */
+function onPaste(e: ClipboardEvent): void {
+  const data = e.clipboardData
+  if (!data)
+    return
+  const found = new Map<string, File>()
+  const keyOf = (f: File): string => `${f.name}:${f.size}:${f.lastModified}`
+  for (const file of data.files ?? []) {
+    if (file)
+      found.set(keyOf(file), file)
+  }
+  if (found.size === 0) {
+    for (const item of data.items ?? []) {
+      if (item.kind !== 'file')
+        continue
+      const file = item.getAsFile()
+      if (file)
+        found.set(keyOf(file), file)
+    }
+  }
+  if (found.size === 0)
+    return
+  e.preventDefault()
+  void addPastedFiles([
+    ...found.values(),
+  ])
 }
 
 function addWorkingDir(): void {
@@ -225,6 +259,7 @@ onUnmounted(() => {
     <!-- 权限确认紧贴输入框上方,与输入区保持衔接 -->
     <GrantDialog />
     <PermissionDialog />
+    <ChoiceDialog />
     <div
       ref="panelEl"
       class="composer"
@@ -237,13 +272,16 @@ onUnmounted(() => {
         v-model="composerInput"
         class="input"
         rows="1"
-        placeholder="输入内容,Enter 发送,Shift+Enter 换行,↑/↓ 翻历史"
+        placeholder="输入内容,Enter 发送,Shift+Enter 换行,↑/↓ 翻历史,可直接粘贴图片/文件"
         @keydown="onInputKeydown"
         @input="onInput"
+        @paste="onPaste"
       />
       <div v-if="state.attachments.length > 0" class="chips">
-        <span v-for="a in state.attachments" :key="a.path" class="chip">
-          📄 {{ a.name }}{{ a.truncated ? ' · 已截断' : '' }}
+        <span v-for="a in state.attachments" :key="a.path" class="chip" :title="a.path">
+          <img v-if="a.preview" class="chip-thumb" :src="a.preview" :alt="a.name">
+          <template v-else>{{ a.isImage ? '🖼️' : '📄' }}</template>
+          {{ a.name }}{{ a.truncated ? ' · 已截断' : '' }}
           <button class="chip-x" title="移除附件" @click="removeAttachment(a.path)">✕</button>
         </span>
       </div>
@@ -275,12 +313,14 @@ onUnmounted(() => {
           <div v-if="openMenu === 'model'" class="menu">
             <button
               v-for="m in modelOptions"
-              :key="m.id"
+              :key="m.key"
               class="menu-item"
-              @click="pickModel(m.id)"
+              :title="m.providerName ? `${m.id} · 入口:${m.providerName}` : m.id"
+              @click="pickModel(m)"
             >
-              <span class="check" :class="{ hidden: m.id !== currentModel }">✓</span>
+              <span class="check" :class="{ hidden: !m.active }">✓</span>
               <span class="menu-label">{{ m.label }}</span>
+              <span v-if="m.providerName" class="menu-provider">{{ m.providerName }}</span>
             </button>
           </div>
         </span>
@@ -370,6 +410,13 @@ onUnmounted(() => {
   max-width: 100%;
 }
 
+.chip-thumb {
+  width: 20px;
+  height: 20px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
 .chip-x {
   border: none;
   background: transparent;
@@ -450,6 +497,14 @@ onUnmounted(() => {
 .menu-label {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.menu-provider {
+  margin-left: auto;
+  padding-left: 8px;
+  font-size: 11px;
+  color: var(--dim);
+  flex-shrink: 0;
 }
 
 .check {

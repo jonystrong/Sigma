@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import type { WorkspaceEntry, WorkspaceTree } from '../sigma'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Tree } from 'vue3-file-tree'
 import { fileIconUrl } from '../file-icons'
 import { sigma } from '../sigma'
+import { state } from '../store'
 import { formatBytes } from '../toolbar-utils'
 
 interface TreeNode {
@@ -27,6 +28,8 @@ const root = ref('')
 const ignored = ref<string[]>([])
 const truncated = ref(false)
 let nextId = 1
+/** 装载序号:快速切换会话/组时只认最后一次请求,避免旧目录结果覆盖新目录 */
+let loadSeq = 0
 
 function toNodes(entries: WorkspaceEntry[]): TreeNode[] {
   return entries.map((entry) => {
@@ -71,10 +74,13 @@ const visibleNodes = computed(() => {
 })
 
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
   error.value = ''
   try {
     const data = await sigma().listWorkspaceFiles()
+    if (seq !== loadSeq)
+      return
     tree.value = data
     root.value = data.root
     ignored.value = data.ignored
@@ -83,12 +89,15 @@ async function load(): Promise<void> {
     nodes.value = toNodes(data.entries)
   }
   catch (err) {
+    if (seq !== loadSeq)
+      return
     error.value = err instanceof Error
       ? err.message
       : String(err)
   }
   finally {
-    loading.value = false
+    if (seq === loadSeq)
+      loading.value = false
   }
 }
 
@@ -99,6 +108,14 @@ function onChange(value: unknown): void {
 }
 
 onMounted(() => {
+  void load()
+})
+
+// 切换组/会话后工作目录变化:文件夹标签立即重扫新目录并清空旧筛选词
+watch(() => state.snapshot?.cwd, (cwd, previous) => {
+  if (!cwd || cwd === previous)
+    return
+  query.value = ''
   void load()
 })
 

@@ -2,7 +2,7 @@
  * window.sigma 桥的镜像类型:与 desktop/preload/index.ts 保持一致。
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
-import type { EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, ModelListInfo, ModelProfile, ModelProfilesInfo } from '../../../src/agent/types'
+import type { AuthField, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, ModelListInfo, ModelProfile, ModelProfilesInfo, UpstreamFormat } from '../../../src/agent/types'
 import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
@@ -11,6 +11,9 @@ import type { EngineTurn } from '../../../src/session/turns'
 export type {
   AgentEvent,
   AgentMessage,
+  AuthField,
+  ChoiceDecision,
+  ChoiceRequest,
   EngineEvent,
   EngineSnapshot,
   EngineTurn,
@@ -24,6 +27,7 @@ export type {
   PermissionRequest,
   SessionSearchHit,
   SessionSummary,
+  UpstreamFormat,
 }
 
 /** 文件选择器返回的单个文件(仅路径与文件名) */
@@ -36,6 +40,26 @@ export interface PickedFile {
 export interface FileContent extends PickedFile {
   truncated: boolean
   content: string
+  /** 图片/二进制附件没有正文,只在消息里附路径 */
+  binary?: boolean
+  isImage?: boolean
+  /** 小图的 data URL,仅用于输入框缩略图 */
+  preview?: string
+  /** 已保存到会话附件目录(切换会话/移除时需要删缓存) */
+  cached?: boolean
+}
+
+/** 保存后的会话附件信息 */
+interface SavedAttachment {
+  path: string
+  name: string
+  mimeType: string
+  size: number
+  isImage: boolean
+  binary: boolean
+  content: string
+  truncated: boolean
+  preview?: string
 }
 
 /** 会话组的展示信息:自定义名 + 置顶时间 */
@@ -101,7 +125,7 @@ export interface SigmaBridge {
   saveModelProfile: (profile: ModelProfile) => Promise<void>
   removeModelProfile: (id: string) => Promise<void>
   activateModelProfile: (id: string, modelId?: string) => Promise<void>
-  fetchProviderModels: (input: { baseURL: string, apiKey: string }) => Promise<string[]>
+  fetchProviderModels: (input: { baseURL: string, apiKey: string, fullURL?: boolean, authField?: AuthField }) => Promise<string[]>
   setFallbackModel: (id: string) => Promise<void>
   windowControl: (action: 'minimize' | 'toggle-maximize' | 'close') => void
   editAction: (action: 'undo' | 'redo' | 'cut' | 'copy' | 'paste') => void
@@ -110,6 +134,8 @@ export interface SigmaBridge {
   setPermissionMode: (mode: PermissionMode) => Promise<void>
   pickFiles: () => Promise<PickedFile[]>
   readFileContent: (path: string) => Promise<FileContent>
+  saveAttachment: (input: { name: string, mimeType: string, data: string }) => Promise<SavedAttachment>
+  removeAttachment: (path: string) => Promise<void>
   pickDirectory: () => Promise<string | null>
   setWorkingDirectory: (dir: string) => Promise<void>
   showCredentialsFolder: () => Promise<void>
@@ -130,6 +156,7 @@ export interface SigmaBridge {
   switchModel: (id: string) => Promise<void>
   saveCredentials: (input: { authToken?: string, apiKey?: string, baseURL?: string }) => Promise<void>
   resolvePermission: (requestId: string, allow: boolean) => void
+  resolveChoice: (requestId: string, decision: ChoiceDecision) => void
   resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number) => void
   persist: () => Promise<void>
   onEngineEvent: (callback: (event: EngineEvent) => void) => () => void

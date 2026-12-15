@@ -42,3 +42,23 @@ export function mergeFileChange(
   records.unshift(next)
   return next
 }
+
+/** 单次文件变更操作:同一文件多次编辑时保留每次的 before/after,用于分支会话继承和精确回滚 */
+export interface FileChangeOp extends FileChange {
+  toolUseId: string
+  at: number
+}
+
+/** 收集消息中 assistant 发起的所有 tool_use id(判断一次编辑是否属于当前会话窗口) */
+export function collectToolUseIds(messages: Array<{ role: string, content: Array<{ type: string, id?: string }> }>): Set<string> {
+  const ids = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant')
+      continue
+    for (const block of message.content) {
+      if (block.type === 'tool_use' && typeof block.id === 'string')
+        ids.add(block.id)
+    }
+  }
+  return ids
+}

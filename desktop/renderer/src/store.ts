@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentMessage, ChatEntry, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
@@ -24,8 +24,16 @@ type ThemeMode = 'light' | 'dark'
 
 /** 模型下拉项:value 是实际模型 id,label 优先用别名显示名 */
 export interface ModelOption {
+  /** 唯一键:同一模型 id 可能属于不同入口 */
+  key: string
   id: string
   label: string
+  /** 所属入口 id;空串表示无入口的自由模型 */
+  providerId: string
+  /** 所属入口名,供菜单展示来源 */
+  providerName: string
+  /** 当前生效项(模型与入口都匹配) */
+  active: boolean
 }
 
 /** 权限模式的中文显示名 */
@@ -52,6 +60,8 @@ export interface SigmaState {
   /** 当前正在执行的工具(spinner 文案用) */
   activeTool: string | null
   permission: { requestId: string, request: PermissionRequest } | null
+  /** 多方案选择:模型给出候选,用户拍板后才继续 */
+  choice: { requestId: string, request: ChoiceRequest } | null
   /** 全自动授权申请:用户点"同意"才真正放开,拒绝则模式保持不变 */
   grant: { requestId: string, detail: GrantRequestDetail } | null
   notices: Notice[]
@@ -113,6 +123,7 @@ interface SessionView {
   busy: boolean
   activeTool: string | null
   permission: { requestId: string, request: PermissionRequest } | null
+  choice: { requestId: string, request: ChoiceRequest } | null
   totals: { inputTokens: number, outputTokens: number }
   pendingTurn: number | null
 }
@@ -125,6 +136,7 @@ export const state = reactive<SigmaState>({
   busy: false,
   activeTool: null,
   permission: null,
+  choice: null,
   grant: null,
   notices: [],
   setupNeeded: false,
@@ -224,6 +236,7 @@ function blankView(): SessionView {
     busy: false,
     activeTool: null,
     permission: null,
+    choice: null,
     totals: { inputTokens: 0, outputTokens: 0 },
     pendingTurn: null,
   }
@@ -260,6 +273,7 @@ function cacheCurrentView(): void {
     busy: state.busy,
     activeTool: state.activeTool,
     permission: state.permission,
+    choice: state.choice,
     totals: { ...state.totals },
     pendingTurn: state.pendingTurn,
   })
@@ -276,6 +290,7 @@ function restoreView(sessionId: string): void {
   state.busy = view?.busy ?? false
   state.activeTool = view?.activeTool ?? null
   state.permission = view?.permission ?? null
+  state.choice = view?.choice ?? null
   state.totals = view
     ? { ...view.totals }
     : { inputTokens: 0, outputTokens: 0 }
@@ -359,25 +374,50 @@ export const credBanner = computed(() => {
   return '凭证未配置:点标题栏 ⚙ 打开模型面板,在其中点凭证配置;或在 ~/.sigma/credentials.json 写入 {"authToken": "...", "baseURL": "..."}'
 })
 
-/** 当前启用的模型入口档案;未启用或已失效时为 null */
-const activeProfile = computed<ModelProfile | null>(() => {
-  const info = state.profiles
-  if (!info?.activeProfileId)
-    return null
-  return info.profiles.find(p => p.id === info.activeProfileId) ?? null
-})
-
-/** 模型下拉项:启用入口的 models(别名做显示名)优先,否则退回快照列表 */
+/**
+ * 输入框模型切换项:完全由 config.json 的 providers 生成(每个入口的 models 列表),
+ * 别名做显示名;没有入口时才退回快照里的自由模型列表。
+ */
 export const modelOptions = computed<ModelOption[]>(() => {
   const current = state.models?.current ?? state.snapshot?.model ?? ''
-  const profile = activeProfile.value
-  const ids = profile && profile.models.length > 0
-    ? profile.models
-    : (state.models?.models ?? state.snapshot?.models ?? [])
-  const options = ids.map(id => ({ id, label: profile?.aliases[id] ?? id }))
-  if (current && !ids.includes(current))
-    options.unshift({ id: current, label: current })
-  return options
+  const activeProviderId = state.profiles?.activeProviderId ?? ''
+  const profiles = state.profiles?.profiles ?? []
+  if (profiles.length > 0) {
+    const options: ModelOption[] = []
+    for (const p of profiles) {
+      for (const id of p.models ?? []) {
+        options.push({
+          key: `${p.id}::${id}`,
+          id,
+          label: p.aliases?.[id] ?? id,
+          providerId: p.id,
+          providerName: p.name,
+          active: id === current && (!activeProviderId || p.id === activeProviderId),
+        })
+      }
+    }
+    // 当前模型不在任何入口清单里时补一条,避免下拉里看不到正在用的模型
+    if (current && !options.some(o => o.id === current)) {
+      options.unshift({
+        key: `free::${current}`,
+        id: current,
+        label: current,
+        providerId: '',
+        providerName: '',
+        active: true,
+      })
+    }
+    return options
+  }
+  const ids = state.models?.models ?? state.snapshot?.models ?? []
+  return ids.map(id => ({
+    key: `free::${id}`,
+    id,
+    label: id,
+    providerId: '',
+    providerName: '',
+    active: id === current,
+  }))
 })
 
 /** 条目参与搜索匹配的文本:普通条目取正文,工具条目取名称加参数/结果预览 */
@@ -890,8 +930,8 @@ export async function activateProfile(id: string, modelId?: string): Promise<voi
 }
 
 /** 一键获取网关模型列表;失败抛错,由调用方展示行内错误 */
-export async function fetchModels(baseURL: string, apiKey: string): Promise<string[]> {
-  return await sigma().fetchProviderModels({ baseURL, apiKey })
+export async function fetchModels(input: { baseURL: string, apiKey: string, fullURL?: boolean, authField?: AuthField }): Promise<string[]> {
+  return await sigma().fetchProviderModels(input)
 }
 
 /** 把一个 agent 增量事件写入其所属会话的视图 */
@@ -945,8 +985,16 @@ function applyAgentEvent(e: AgentEvent, view: SessionView, sessionId: string): v
 
 /** 切换当前显示视图:缓存旧会话、恢复目标会话;后台 runner 不受影响 */
 function focusView(sessionId: string): void {
-  if (activeSessionId && activeSessionId !== sessionId)
+  if (activeSessionId && activeSessionId !== sessionId) {
     cacheCurrentView()
+    // 待发送附件属于上一个会话的缓存目录:切会话时丢弃并删缓存
+    const pending = state.attachments
+    state.attachments = []
+    for (const a of pending) {
+      if (a.cached)
+        void sigma().removeAttachment(a.path).catch(() => {})
+    }
+  }
   activeSessionId = sessionId
   restoreView(sessionId)
   // 立刻切到目标会话的缓存,避免异步装载期间还显示上一个会话的变更记录
@@ -1044,13 +1092,17 @@ function handleEvent(event: EngineEvent): void {
       view.busy = event.busy
       if (!event.busy) {
         discardStreaming(view)
-        // 回合已结束仍未答复的权限弹窗视为过期(abort 会 cancelAll)
+        // 回合已结束仍未答复的权限/选择弹窗视为过期(abort 会 cancelAll)
         view.permission = null
+        view.choice = null
       }
       break
     }
     case 'permission-request':
       viewOf(event.sessionId).permission = { requestId: event.requestId, request: event.request }
+      break
+    case 'choice-request':
+      viewOf(event.sessionId).choice = { requestId: event.requestId, request: event.request }
       break
     case 'grant-request':
       state.grant = { requestId: event.requestId, detail: event.detail }
@@ -1110,13 +1162,16 @@ async function runningSessions(): Promise<void> {
   }
 }
 
-/** 把附件拼成文本块追加在输入之后:每个附件一个 fenced code block */
+/** 把附件拼成文本块追加在输入之后:文本附件带 fenced code block,二进制只附路径 */
 function composeMessage(text: string): string {
   if (state.attachments.length === 0)
     return text
   let payload = text
   for (const a of state.attachments) {
-    payload += `\n\n[附件 ${a.name} (${a.path})${a.truncated ? ' · 已截断' : ''}]\n\`\`\`\n${a.content}\n\`\`\``
+    const label = `[附件 ${a.isImage ? '图片' : '文件'} ${a.name} (${a.path})${a.truncated ? ' · 已截断' : ''}]`
+    payload += a.binary
+      ? `\n\n${label}\n(二进制内容已保存到会话附件目录)`
+      : `\n\n${label}\n\`\`\`\n${a.content}\n\`\`\``
   }
   return payload
 }
@@ -1198,8 +1253,52 @@ export async function addAttachments(): Promise<void> {
   }
 }
 
+/** 把剪贴板里的文件/图片保存到当前会话的附件目录,再作为待发送附件显示 */
+export async function addPastedFiles(files: File[]): Promise<void> {
+  for (const file of files) {
+    try {
+      const data = await fileToBase64(file)
+      const saved = await sigma().saveAttachment({
+        name: file.name,
+        mimeType: file.type,
+        data,
+      })
+      state.attachments.push({
+        path: saved.path,
+        name: saved.name,
+        content: saved.content,
+        truncated: saved.truncated,
+        binary: saved.binary,
+        isImage: saved.isImage,
+        cached: true,
+        ...(saved.preview
+          ? { preview: saved.preview }
+          : {}),
+      })
+    }
+    catch (error) {
+      pushError(`保存附件失败:${error instanceof Error
+        ? error.message
+        : String(error)}`)
+    }
+  }
+}
+
+/** File → base64(分块拼接,避免大图触发参数上限) */
+async function fileToBase64(file: File): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  const CHUNK = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += CHUNK)
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+  return btoa(binary)
+}
+
 export function removeAttachment(path: string): void {
+  const target = state.attachments.find(a => a.path === path)
   state.attachments = state.attachments.filter(a => a.path !== path)
+  if (target?.cached)
+    void sigma().removeAttachment(path).catch(() => {})
 }
 
 /** 切换权限模式:引擎侧会发 notice,这里同步本地状态并刷新快照 */
@@ -1541,9 +1640,13 @@ export async function removeGroup(cwd: string): Promise<void> {
   void refreshSnapshot()
 }
 
-export async function switchModel(id: string): Promise<void> {
+/** 切换模型:入口模型连入口(地址/令牌/客户端)一起启用,自由模型只改 modelId */
+export async function switchModel(option: ModelOption): Promise<void> {
   try {
-    await sigma().switchModel(id)
+    if (option.providerId)
+      await sigma().activateModelProfile(option.providerId, option.id)
+    else
+      await sigma().switchModel(option.id)
   }
   catch (error) {
     pushError(error instanceof Error
@@ -1551,8 +1654,12 @@ export async function switchModel(id: string): Promise<void> {
       : String(error))
     return
   }
-  await loadModels()
-  await refreshSnapshot()
+  // 引擎可能同时切换了入口(地址/令牌),档案也要一起刷新
+  await Promise.all([
+    loadProfiles(),
+    loadModels(),
+    refreshSnapshot(),
+  ])
 }
 
 export async function saveCredentials(authToken: string, baseURL: string): Promise<void> {
@@ -1580,6 +1687,12 @@ export async function saveCredentials(authToken: string, baseURL: string): Promi
 export function resolvePermission(id: string, allow: boolean): void {
   state.permission = null
   sigma().resolvePermission(id, allow)
+}
+
+/** 答复多方案选择:选项 / 其他自定义 / 取消,由用户显式点选才回填引擎 */
+export function resolveChoice(id: string, decision: ChoiceDecision): void {
+  state.choice = null
+  sigma().resolveChoice(id, decision)
 }
 
 /** 答复全自动授权申请:同意后引擎才切到 allow,并带 30 分钟有效期 */

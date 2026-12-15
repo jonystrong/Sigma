@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react'
+import type { ChoiceRequest } from '../interaction/types'
 import type { PermissionRequest } from '../permissions/types'
 import type { BannerInfo, HistoryEntry, UiState, UiStore } from './ui-store'
 import { Box, Static, Text, useInput } from 'ink'
@@ -142,13 +143,87 @@ function resolvePermissionKeys(store: UiStore, chunk: string, key: { escape?: bo
   return true
 }
 
-function editLine(input: string, append: (next: string) => void, chunk: string, key: { backspace?: boolean, delete?: boolean, ctrl?: boolean, meta?: boolean }): void {
+function ChoiceBox({ request, custom, input }: { request: ChoiceRequest, custom: boolean, input: string }): ReactNode {
+  return (
+    <Box borderStyle="round" flexDirection="column" paddingX={1} borderColor="green" alignSelf="flex-start">
+      <Text color="green">{`[请选择] ${request.question}`}</Text>
+      {request.options.map((option, index) => (
+        <Text key={option.id} color={option.recommended ? 'green' : undefined}>
+          {`  ${index + 1}. ${option.label}`}
+          {option.recommended ? ' （推荐）' : ''}
+          {option.description
+            ? ` · ${option.description}`
+            : ''}
+        </Text>
+      ))}
+      <Text dimColor>{'  数字键选择 · O 其他(自定义输入) · Esc 取消'}</Text>
+      {custom && <Text color="cyan">{`  > ${input}`}</Text>}
+    </Box>
+  )
+}
+
+interface EditKey {
+  escape?: boolean
+  return?: boolean
+  backspace?: boolean
+  delete?: boolean
+  ctrl?: boolean
+  meta?: boolean
+}
+
+function editLine(input: string, append: (next: string) => void, chunk: string, key: EditKey): void {
   if (key.backspace || key.delete) {
     append(input.slice(0, -1))
   }
   else if (!key.ctrl && !key.meta && chunk) {
     append(input + chunk)
   }
+}
+
+/** 方案选择按键:数字选一项,O 进自由输入,Esc 取消;返回是否处于选择态 */
+function resolveChoiceKeys(store: UiStore, chunk: string, key: EditKey, ui: {
+  custom: boolean
+  setCustom: (next: boolean) => void
+  input: string
+  setInput: (next: string) => void
+}): boolean {
+  const pending = store.getState().choice
+  if (!pending)
+    return false
+
+  if (key.escape) {
+    store.setChoice(null)
+    ui.setCustom(false)
+    pending.resolve({ kind: 'cancel' })
+    return true
+  }
+  if (ui.custom) {
+    if (key.return) {
+      const text = ui.input.trim()
+      store.setChoice(null)
+      ui.setCustom(false)
+      ui.setInput('')
+      pending.resolve(text
+        ? { kind: 'other', text }
+        : { kind: 'cancel' })
+    }
+    else {
+      editLine(ui.input, ui.setInput, chunk, key)
+    }
+    return true
+  }
+
+  const index = Number(chunk) - 1
+  if (/^[1-9]$/.test(chunk) && index >= 0 && index < pending.request.options.length) {
+    store.setChoice(null)
+    pending.resolve({ kind: 'option', optionId: pending.request.options[index]!.id })
+    return true
+  }
+  if (chunk.toLowerCase() === 'o') {
+    ui.setCustom(true)
+    ui.setInput('')
+  }
+  return true
 }
 
 export function SigmaApp(props: {
@@ -158,10 +233,25 @@ export function SigmaApp(props: {
   const { store, callbacks } = props
   const state = useUiState(store)
   const [input, setInput] = useState('')
+  const [choiceCustom, setChoiceCustom] = useState(false)
   const busy = state.busy || state.spinnerLabel !== null
+
+  useEffect(() => {
+    if (!state.choice)
+      setChoiceCustom(false)
+  }, [state.choice])
 
   useInput((chunk, key) => {
     const current = store.getState()
+
+    if (resolveChoiceKeys(store, chunk, key, {
+      custom: choiceCustom,
+      setCustom: setChoiceCustom,
+      input,
+      setInput,
+    })) {
+      return
+    }
 
     if (resolvePermissionKeys(store, chunk, key))
       return
@@ -217,6 +307,7 @@ export function SigmaApp(props: {
         </Box>
       )}
       {state.permission && <PermissionBox request={state.permission.request} />}
+      {state.choice && <ChoiceBox request={state.choice.request} custom={choiceCustom} input={input} />}
 
       <Box>
         {state.question

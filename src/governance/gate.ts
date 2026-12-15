@@ -13,6 +13,8 @@ export interface GateInput {
   sensitivity: Sensitivity
   /** 入参摘要,用于"同一回合内拒绝后不再反复打扰" */
   digest?: string
+  /** 交互型工具:弹窗即用户决策,权限门直接放行 */
+  interactive?: 'choice'
 }
 
 export interface GateState {
@@ -88,6 +90,10 @@ export function judgeGate(state: GateState, input: GateInput): GateVerdict {
   const now = state.now?.() ?? Date.now()
   const required = state.requiredFor(input.tool)
   const grantActive = isGrantActive(state.grant, input.tool, now)
+
+  // 0. 交互型工具(多方案选择):让用户拍板本身就是确认,权限门不重复问
+  if (input.interactive === 'choice')
+    return { action: 'run' }
 
   // 1. 本回合已拒绝:不再骚扰用户,直接回绝(带原因)
   if (input.digest && state.denied?.has(`${input.tool}:${input.digest}`))

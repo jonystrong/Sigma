@@ -1,4 +1,5 @@
 import type { AgentEvent } from '../core/types'
+import type { ChoiceDecision, ChoicePrompter, ChoiceRequest } from '../interaction/types'
 import type { PermissionPrompter, PermissionRequest, PrompterDecision } from '../permissions/types'
 
 export interface BannerInfo {
@@ -29,6 +30,11 @@ export interface PendingPermission {
   resolve: (decision: PrompterDecision) => void
 }
 
+export interface PendingChoice {
+  request: ChoiceRequest
+  resolve: (decision: ChoiceDecision) => void
+}
+
 export interface PendingQuestion {
   question: string
   submit: (answer: string) => void
@@ -45,6 +51,7 @@ export interface UiState {
   spinnerLabel: string | null
   busy: boolean
   permission: PendingPermission | null
+  choice: PendingChoice | null
   question: PendingQuestion | null
 }
 
@@ -60,6 +67,7 @@ export class UiStore {
     spinnerLabel: null,
     busy: false,
     permission: null,
+    choice: null,
     question: null,
   }
 
@@ -129,6 +137,10 @@ export class UiStore {
     this.update({ permission: pending })
   }
 
+  setChoice(pending: PendingChoice | null): void {
+    this.update({ choice: pending })
+  }
+
   setQuestion(pending: PendingQuestion | null): void {
     this.update({ question: pending })
   }
@@ -165,6 +177,21 @@ export class UiStore {
     if (pending) {
       this.setPermission(null)
       pending.resolve({ decision: 'deny', reason: '用户中断' })
+    }
+  }
+
+  /** 多方案选择:数字键选一项,O 键自由输入,Esc 取消 */
+  confirmChoice(request: ChoiceRequest): Promise<ChoiceDecision> {
+    return new Promise((resolve) => {
+      this.setChoice({ request, resolve })
+    })
+  }
+
+  cancelPendingChoice(): void {
+    const pending = this.state.choice
+    if (pending) {
+      this.setChoice(null)
+      pending.resolve({ kind: 'cancel' })
     }
   }
 }
@@ -221,5 +248,18 @@ export class InkPrompter implements PermissionPrompter {
 
   cancelPending(): void {
     this.store.cancelPendingPermission()
+  }
+}
+
+/** loop 的 ChoicePrompter 适配:决定权交给终端里的方案选择框 */
+export class InkChoicePrompter implements ChoicePrompter {
+  constructor(private readonly store: UiStore) {}
+
+  ask(request: ChoiceRequest): Promise<ChoiceDecision> {
+    return this.store.confirmChoice(request)
+  }
+
+  cancelPending(): void {
+    this.store.cancelPendingChoice()
   }
 }

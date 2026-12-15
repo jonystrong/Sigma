@@ -50,6 +50,11 @@ async function onAction(action: ToolAction): Promise<void> {
   }
 }
 
+// 切换组/会话后清掉旧目录遗留的终端错误提示
+watch(() => state.snapshot?.cwd, () => {
+  state.toolbarTerminalMessage = ''
+})
+
 // 对话区点“查看变更”时,在新标签中打开对应 diff
 watch(() => state.toolbarChangeRequest, (id) => {
   if (!id)

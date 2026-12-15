@@ -1,11 +1,13 @@
-import type { GroupMeta, ModelProfile } from '../config/store'
+import type { AuthField, GroupMeta, ModelProfile } from '../config/store'
 import type { AgentEvent, AgentMessage, FileChange, TurnSummary } from '../core/types'
+import type { ChoiceDecision, ChoiceRequest } from '../interaction/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
 import type { SessionSearchHit, SessionSummary } from '../session/store'
 import type { EngineTurn } from '../session/turns'
 
-export type { GroupMeta, ModelProfile } from '../config/store'
+export type { AuthField, GroupMeta, ModelProfile, UpstreamFormat } from '../config/store'
 export type { FileChange, FileChangeStatus } from '../core/types'
+export type { ChoiceDecision, ChoiceOption, ChoiceRequest } from '../interaction/types'
 
 /** 一条持久化的文件变更记录:按会话存盘,重启后仍可回看 diff */
 export interface FileChangeRecord extends FileChange {
@@ -76,6 +78,8 @@ export type EngineEvent
     | { type: 'turn-error', sessionId: string, message: string, auth?: boolean, aborted?: boolean }
     | { type: 'busy', sessionId: string, busy: boolean }
     | { type: 'permission-request', sessionId: string, requestId: string, request: PermissionRequest }
+    /** 多方案选择:宿主弹窗让用户拍板,经 resolveChoice 回填 */
+    | { type: 'choice-request', sessionId: string, requestId: string, request: ChoiceRequest }
     /** 请求用户二次确认"开启全自动":用户点头才产生 grant,未确认前模式不变 */
     | { type: 'grant-request', sessionId: string, requestId: string, detail: GrantRequestDetail }
     /** 写入类工具成功修改文件;渲染层据此显示变更状态与逐行 diff */
@@ -90,6 +94,20 @@ export type EngineEvent
 export type SendMessageResult
   = | { ok: true, summary: TurnSummary }
     | { ok: false, error: string, auth?: boolean, aborted?: boolean, limitReached?: boolean }
+
+export interface SavedAttachment {
+  path: string
+  name: string
+  mimeType: string
+  size: number
+  isImage: boolean
+  /** 非文本文件:没有正文,只在消息里附路径 */
+  binary: boolean
+  content: string
+  truncated: boolean
+  /** 小图的 data URL,仅用于输入框缩略图 */
+  preview?: string
+}
 
 /** 最多同时进行的会话数(超出时拒绝新的发送并提示) */
 export const MAX_CONCURRENT_SESSIONS = 3
@@ -135,6 +153,10 @@ export interface AgentEngine {
   resumeSession: (id: string) => Promise<void>
   /** 删除历史会话文件;删除当前会话会自动重置为新会话 */
   removeSession: (id: string) => Promise<void>
+  /** 把粘贴/上传的图片与文件保存到当前会话的附件目录,返回可展示的附件信息 */
+  saveAttachment: (input: { name: string, mimeType: string, data: string }) => Promise<SavedAttachment>
+  /** 删除单个会话附件缓存(移除输入框里的待发送附件时调用) */
+  removeAttachment: (path: string) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>
   /** 指定会话(默认当前)的完整消息(渲染层用于恢复聊天记录) */
   history: (sessionId?: string) => AgentMessage[]
@@ -161,7 +183,7 @@ export interface AgentEngine {
   removeModelProfile: (id: string) => Promise<void>
   activateModelProfile: (id: string, modelId?: string) => Promise<void>
   /** 一键获取网关模型列表(GET /v1/models);网关不支持时抛错 */
-  fetchProviderModels: (input: { baseURL: string, apiKey: string }) => Promise<string[]>
+  fetchProviderModels: (input: { baseURL: string, apiKey: string, fullURL?: boolean, authField?: AuthField }) => Promise<string[]>
   /** 设置当前入口的默认兜底模型(回合失败时自动重试一次) */
   setFallbackModel: (id: string) => Promise<void>
   /** 凭证:写入 credentials.json 并重建客户端,立即生效 */
@@ -176,6 +198,8 @@ export interface AgentEngine {
   setGroupMeta: (cwd: string, meta: GroupMeta | null) => Promise<Record<string, GroupMeta>>
   /** 解决权限询问(对应 onEvent 里的 permission-request) */
   resolvePermission: (requestId: string, allow: boolean) => void
+  /** 解决多方案选择(对应 onEvent 里的 choice-request) */
+  resolveChoice: (requestId: string, decision: ChoiceDecision) => void
   /** 解决全自动授权申请(对应 onEvent 里的 grant-request);allow 才真正切到 allow */
   resolveAutoModeGrant: (requestId: string, allow: boolean, ttlMinutes?: number) => void
   /** 立即持久化当前会话 */

@@ -2,6 +2,7 @@ import type { CompactionConfig } from '../compaction/types'
 import type { Gate } from '../governance/gate'
 import type { AuditEvent, AuditSink, Handoff } from '../governance/types'
 import type { HookRunner } from '../hooks/types'
+import type { ChoicePrompter, ChoiceRequest } from '../interaction/types'
 import type { ModelClient } from '../model/types'
 import type { PermissionPolicy, PermissionPrompter, PermissionRequest } from '../permissions/types'
 import type { Session } from '../session/types'
@@ -12,6 +13,7 @@ import type { UsageTracker } from './usage'
 import { maybeAutoCompact } from '../compaction'
 import { effectiveSensitivity } from '../governance/command-risk'
 import { createGate, digestInput } from '../governance/gate'
+import { toChoiceRequest } from '../interaction/choices'
 
 type ToolUse = Extract<ContentBlock, { type: 'tool_use' }>
 interface ToolOutcome { block: Extract<ContentBlock, { type: 'tool_result' }>, meta?: Record<string, unknown> }
@@ -26,6 +28,8 @@ export interface TurnDeps {
   usage: UsageTracker
   context: ToolContext
   prompter?: PermissionPrompter
+  /** 多方案选择通道:宿主弹窗让用户拍板,内核只消费决策 */
+  choicePrompter?: ChoicePrompter
   hooks?: HookRunner
   /** 边界门:缺省时按 permissions 现造一个(等价旧行为,但保留不可逆 handoff) */
   gate?: Gate
@@ -217,6 +221,9 @@ async function runToolUse(use: ToolUse, deps: TurnDeps, gate: Gate): Promise<Too
     input: use.input,
     sensitivity,
     digest,
+    ...(spec?.interactive
+      ? { interactive: spec.interactive }
+      : {}),
   })
   const base = {
     tool: use.name,
@@ -261,7 +268,87 @@ async function runToolUse(use: ToolUse, deps: TurnDeps, gate: Gate): Promise<Too
       return refusal
   }
 
+  // 交互型工具:不执行副作用,只把用户的选择回填给模型
+  if (spec?.interactive === 'choice') {
+    const request = toChoiceRequest(use.input)
+    if (!request) {
+      return {
+        block: errorResult(use.id, { error: 'invalid_choice_input', tool: use.name }),
+      }
+    }
+    return askThroughChoice(use, deps, request)
+  }
+
   return executeTool(use, deps)
+}
+
+/** 走用户选择通道;未选定前不给模型任何"已决定"的信号 */
+async function askThroughChoice(use: ToolUse, deps: TurnDeps, request: ChoiceRequest): Promise<ToolOutcome> {
+  if (!deps.choicePrompter) {
+    return {
+      block: errorResult(use.id, {
+        error: 'choice_channel_missing',
+        tool: use.name,
+        instruction: '当前运行没有用户选择通道,不要自行决定;直接向用户列出方案并等待回复。',
+      }),
+    }
+  }
+
+  const decision = await deps.choicePrompter.ask(request)
+  if (decision.kind === 'cancel') {
+    return {
+      block: errorResult(use.id, {
+        status: 'cancelled',
+        question: request.question,
+        reason: '用户取消选择;不要执行任何方案,也不要换工具绕过。',
+      }),
+    }
+  }
+
+  if (decision.kind === 'other') {
+    return {
+      block: {
+        type: 'tool_result',
+        toolUseId: use.id,
+        isError: false,
+        output: JSON.stringify({
+          status: 'chosen',
+          question: request.question,
+          optionId: 'other',
+          label: '其他',
+          text: decision.text,
+          source: 'other',
+        }),
+      },
+    }
+  }
+
+  const option = request.options.find(item => item.id === decision.optionId)
+  if (!option) {
+    return {
+      block: errorResult(use.id, {
+        error: 'invalid_choice',
+        reason: `用户选择了未登记的 optionId: ${decision.optionId}`,
+      }),
+    }
+  }
+  return {
+    block: {
+      type: 'tool_result',
+      toolUseId: use.id,
+      isError: false,
+      output: JSON.stringify({
+        status: 'chosen',
+        question: request.question,
+        optionId: option.id,
+        label: option.label,
+        ...(option.description
+          ? { description: option.description }
+          : {}),
+        source: 'option',
+      }),
+    },
+  }
 }
 
 /** 走确认通道(UI/终端);返回 null 表示放行,否则是拒绝结果 */

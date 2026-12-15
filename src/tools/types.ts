@@ -26,5 +26,10 @@ export interface ToolSpec<S extends z.ZodType = z.ZodType> {
    * 未声明按 sensitive 处理(保守默认);bash/node_repl 还会按命令内容再升级。
    */
   sensitivity?: Sensitivity
+  /**
+   * 交互型工具:执行前必须把决策交给用户(如多方案选择)。
+   * 边界门对这类工具直接放行:弹窗本身就是用户的确认,不该再问一次权限。
+   */
+  interactive?: 'choice'
   execute: (input: z.infer<S>, ctx: ToolContext) => Promise<ToolResult>
 }

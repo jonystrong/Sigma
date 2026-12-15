@@ -1,5 +1,6 @@
 import type { AuditEvent } from '../governance/types'
 import type { HookRunner } from '../hooks/types'
+import type { ChoiceDecision, ChoicePrompter, ChoiceRequest } from '../interaction/types'
 import type { MockTurn } from '../model/mock'
 import type { PermissionMode, PermissionPrompter, PermissionRequest } from '../permissions/types'
 import type { ToolSpec } from '../tools/types'
@@ -9,6 +10,7 @@ import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import { MockModelClient } from '../model/mock'
 import { createSession } from '../session/types'
+import { askUserTool } from '../tools/ask-user'
 import { echoTool } from '../tools/echo'
 import { defineTool, ToolRegistry } from '../tools/registry'
 import { runTurn } from './loop'
@@ -51,6 +53,7 @@ interface SetupOptions {
   script: MockTurn[]
   mode?: PermissionMode
   prompter?: PermissionPrompter
+  choicePrompter?: ChoicePrompter
   hooks?: HookRunner
   maxTurns?: number
   tools?: ToolRegistry
@@ -72,6 +75,7 @@ function setup(options: SetupOptions) {
     usage: new UsageTracker(),
     context: { cwd: '/sandbox', env: {} },
     prompter: options.prompter,
+    choicePrompter: options.choicePrompter,
     hooks: options.hooks,
     onEvent: (e) => {
       events.push(e)
@@ -448,5 +452,147 @@ describe('runTurn', () => {
     expect(payload.handoff.command).toContain('destroy')
     expect(events.some(e => e.type === 'handoff')).toBe(true)
     expect(auditEvents.map(e => e.kind)).toContain('handoff')
+  })
+
+  it('把多方案决策交给选择通道,推荐项排第一且先拿到结果再继续', async () => {
+    const requests: ChoiceRequest[] = []
+    const choicePrompter: ChoicePrompter = {
+      ask: async (request) => {
+        requests.push(request)
+        return { kind: 'option', optionId: 'b' }
+      },
+    }
+    const { session, deps } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'c1',
+            name: 'ask_user',
+            input: {
+              question: '选哪种方案?',
+              options: [
+                { id: 'a', label: '方案 A' },
+                { id: 'b', label: '方案 B', recommended: true },
+              ],
+            },
+          },
+        },
+        { text: '按你选的方案继续' },
+      ],
+      mode: 'readonly',
+      tools: makeRegistry(echoTool, askUserTool),
+      choicePrompter,
+    })
+
+    const summary = await runTurn(session, '有两个方案', deps)
+
+    expect(summary).toMatchObject({ iterations: 2 })
+    expect(requests).toHaveLength(1)
+    expect(requests[0]?.options.map(option => option.id)).toEqual(['b', 'a'])
+    expect(requests[0]?.options[0]?.recommended).toBe(true)
+    const block = session.messages[2]?.content[0] as ToolResultBlock
+    expect(block.isError).toBe(false)
+    expect(JSON.parse(block.output)).toMatchObject({
+      status: 'chosen',
+      optionId: 'b',
+      label: '方案 B',
+      source: 'option',
+    })
+  })
+
+  it('用户选「其他」时把自定义文本回填给模型', async () => {
+    const decision: ChoiceDecision = { kind: 'other', text: '用第三种方案' }
+    const { session, deps } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'c1',
+            name: 'ask_user',
+            input: {
+              question: '选哪种方案?',
+              options: [
+                { id: 'a', label: '方案 A' },
+                { id: 'b', label: '方案 B' },
+              ],
+            },
+          },
+        },
+        { text: '好的' },
+      ],
+      tools: makeRegistry(echoTool, askUserTool),
+      choicePrompter: {
+        ask: async () => decision,
+      },
+    })
+
+    await runTurn(session, '选一下', deps)
+
+    const block = session.messages[2]?.content[0] as ToolResultBlock
+    expect(block.isError).toBe(false)
+    expect(JSON.parse(block.output)).toMatchObject({
+      status: 'chosen',
+      optionId: 'other',
+      text: '用第三种方案',
+      source: 'other',
+    })
+  })
+
+  it('取消选择时返回错误结果,不给模型任何"已选定"的信号', async () => {
+    const { session, deps } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'c1',
+            name: 'ask_user',
+            input: {
+              question: '选哪种方案?',
+              options: [
+                { id: 'a', label: '方案 A' },
+                { id: 'b', label: '方案 B' },
+              ],
+            },
+          },
+        },
+        { text: '好,先不动' },
+      ],
+      tools: makeRegistry(echoTool, askUserTool),
+      choicePrompter: {
+        ask: async () => ({ kind: 'cancel' }),
+      },
+    })
+
+    await runTurn(session, '选一下', deps)
+
+    const block = session.messages[2]?.content[0] as ToolResultBlock
+    expect(block.isError).toBe(true)
+    expect(JSON.parse(block.output)).toMatchObject({ status: 'cancelled' })
+  })
+
+  it('没有选择通道时如实报错,不自行决定', async () => {
+    const { session, deps } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'c1',
+            name: 'ask_user',
+            input: {
+              question: '选哪种方案?',
+              options: [
+                { id: 'a', label: '方案 A' },
+                { id: 'b', label: '方案 B' },
+              ],
+            },
+          },
+        },
+        { text: '你得自己选' },
+      ],
+      tools: makeRegistry(echoTool, askUserTool),
+    })
+
+    await runTurn(session, '选一下', deps)
+
+    const block = session.messages[2]?.content[0] as ToolResultBlock
+    expect(block.isError).toBe(true)
+    expect(JSON.parse(block.output)).toMatchObject({ error: 'choice_channel_missing' })
   })
 })

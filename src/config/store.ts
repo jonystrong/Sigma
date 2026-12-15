@@ -5,6 +5,11 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { atomicWriteFile } from '../fs/atomic'
 
+/** 上游原生协议;非 anthropic 时由外部路由转成 Anthropic Messages */
+export type UpstreamFormat = 'anthropic' | 'openai-chat' | 'openai-responses' | 'gemini'
+/** 认证字段:AUTH_TOKEN 走 Bearer,API_KEY 走 x-api-key */
+export type AuthField = 'AUTH_TOKEN' | 'API_KEY'
+
 /** 模型入口档案:一个网关/供应商的完整配置 */
 export interface ModelProfile {
   id: string
@@ -24,6 +29,12 @@ export interface ModelProfile {
   aliases: Record<string, string>
   /** 默认兜底模型(回合失败时自动重试一次) */
   fallbackModel?: string
+  /** 上游格式(高级选项),默认 anthropic */
+  upstreamFormat?: UpstreamFormat
+  /** 完整 URL(高级选项):baseURL 直接作为请求地址,不再拼接路径 */
+  fullURL?: boolean
+  /** 认证字段(高级选项),默认 AUTH_TOKEN */
+  authField?: AuthField
 }
 
 /** 会话组的展示信息(按工作目录索引;组本身由会话的 cwd 决定) */
@@ -53,6 +64,8 @@ export interface SigmaConfig {
   credentialsPath?: string
   /** 会话组自定义名/置顶,键是工作目录绝对路径 */
   groups?: Record<string, GroupMeta>
+  /** 存在组目录会话(.sigma/<sessionId>/)的工作目录,查询/删除时一起扫 */
+  sessionGroups?: string[]
 }
 
 export const DEFAULT_MODEL_CANDIDATES = [

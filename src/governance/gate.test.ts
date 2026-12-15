@@ -117,6 +117,17 @@ describe('judgeGate', () => {
       reason: expect.stringContaining('已拒绝'),
     })
   })
+
+  it('交互型选择工具在 readonly / prompt 下都不再问权限', () => {
+    for (const mode of ['readonly', 'prompt', 'allow'] as PermissionMode[]) {
+      expect(judgeGate(state(mode), {
+        tool: 'ask_user',
+        input: { question: '选一个' },
+        sensitivity: 'reversible',
+        interactive: 'choice',
+      })).toEqual({ action: 'run' })
+    }
+  })
 })
 
 describe('isGrantActive', () => {

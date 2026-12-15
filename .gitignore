@@ -4,5 +4,6 @@ out
 release
 .vscode
 .eslintcache
+.sigma/
 *.log
 *.tsbuildinfo

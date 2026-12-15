@@ -63,6 +63,35 @@ describe('uiStore', () => {
     current?.resolve({ decision: 'allow' })
     await expect(second).resolves.toEqual({ decision: 'allow' })
   })
+
+  it('confirmChoice resolves option, other and cancel decisions', async () => {
+    const store = new UiStore()
+    const request = {
+      question: '选一个',
+      options: [
+        { id: 'a', label: 'A', recommended: true },
+        { id: 'b', label: 'B' },
+      ],
+    }
+
+    const first = store.confirmChoice(request)
+    expect(store.getState().choice?.request).toEqual(request)
+    const firstPending = store.getState().choice
+    store.setChoice(null)
+    firstPending?.resolve({ kind: 'option', optionId: 'a' })
+    await expect(first).resolves.toEqual({ kind: 'option', optionId: 'a' })
+    expect(store.getState().choice).toBeNull()
+
+    const second = store.confirmChoice(request)
+    const secondPending = store.getState().choice
+    store.setChoice(null)
+    secondPending?.resolve({ kind: 'other', text: '我自己来' })
+    await expect(second).resolves.toEqual({ kind: 'other', text: '我自己来' })
+
+    const third = store.confirmChoice(request)
+    store.cancelPendingChoice()
+    await expect(third).resolves.toEqual({ kind: 'cancel' })
+  })
 })
 
 describe('eventBridge', () => {

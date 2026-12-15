@@ -24,6 +24,7 @@ import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { defaultSessionsDir, estimateTokens, listSessions, loadSessionFile, saveSession } from '../session/store'
 import { createSession } from '../session/types'
 import { createAgentTool } from '../subagent/agent-tool'
+import { askUserTool } from '../tools/ask-user'
 import { bashTool } from '../tools/bash'
 import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
@@ -40,7 +41,7 @@ import { webFetchTool } from '../tools/web-fetch'
 import { webSearchTool } from '../tools/web-search'
 import { writeFileTool } from '../tools/write-file'
 import { SigmaApp } from './app'
-import { createEventBridge, InkPrompter, UiStore } from './ui-store'
+import { createEventBridge, InkChoicePrompter, InkPrompter, UiStore } from './ui-store'
 
 interface CliOptions {
   model?: string
@@ -122,10 +123,11 @@ async function resumeSession(
   store: UiStore,
   session: Session,
   tracker: UsageTracker,
+  groupDirs: string[],
 ): Promise<void> {
-  const sessions = await listSessions()
+  const sessions = await listSessions(defaultSessionsDir(), groupDirs)
   if (sessions.length === 0) {
-    store.print('没有历史会话(~/.sigma/sessions/ 为空)')
+    store.print('没有历史会话(~/.sigma/sessions/ 与各工作目录 .sigma/ 均为空)')
     return
   }
   store.print('最近会话:')
@@ -210,6 +212,7 @@ async function main(): Promise<void> {
   const session = createSession()
   const tracker = new UsageTracker()
   const prompter = new InkPrompter(store)
+  const choicePrompter = new InkChoicePrompter(store)
   const context: ToolContext = {
     cwd: process.cwd(),
     env: {},
@@ -235,6 +238,7 @@ async function main(): Promise<void> {
     usage: tracker,
     context,
     prompter,
+    choicePrompter,
     onEvent: createEventBridge(store),
     autoCompact: {
       maxMessages: DEFAULT_MAX_MESSAGES,
@@ -257,6 +261,7 @@ async function main(): Promise<void> {
     registry.register(tool)
   for (const tool of DEFERRED_TOOLS)
     registry.register(tool, { deferred: true })
+  registry.register(askUserTool)
   registry.register(createAgentTool({
     getClient: () => clientRef.current,
     getModelId: () => deps.modelId,
@@ -333,7 +338,7 @@ async function main(): Promise<void> {
       Object.assign(session, createSession())
       tracker.reset()
     },
-    resume: () => resumeSession(store, session, tracker),
+    resume: () => resumeSession(store, session, tracker, config.sessionGroups ?? []),
     login: async () => {
       await runCredentialSetup()
     },
@@ -430,6 +435,7 @@ async function main(): Promise<void> {
         onAbort: () => {
           activeController?.abort()
           store.cancelPendingPermission()
+          store.cancelPendingChoice()
         },
         onExit: () => {
           instance?.unmount()

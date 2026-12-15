@@ -1,5 +1,6 @@
 import type { WebContents } from 'electron'
-import type { AgentEngine, EngineEvent, GroupMeta } from '../../src/agent/types'
+import type { AgentEngine, AuthField, EngineEvent, GroupMeta } from '../../src/agent/types'
+import type { ChoiceDecision } from '../../src/interaction/types'
 import type { PermissionMode } from '../../src/permissions/types'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -24,6 +25,7 @@ interface WorkspaceEntry {
 const IGNORED_DIRS = new Set([
   'node_modules',
   '.git',
+  '.sigma',
   'out',
   'release',
   'dist',
@@ -160,10 +162,11 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
   ipcMain.handle('sigma:save-model-profile', (_event, profile) => engine.saveModelProfile(profile))
   ipcMain.handle('sigma:remove-model-profile', (_event, id: string) => engine.removeModelProfile(id))
   ipcMain.handle('sigma:activate-model-profile', (_event, id: string, modelId?: string) => engine.activateModelProfile(id, modelId))
-  ipcMain.handle('sigma:fetch-provider-models', (_event, input: { baseURL: string, apiKey: string }) => engine.fetchProviderModels(input))
+  ipcMain.handle('sigma:fetch-provider-models', (_event, input: { baseURL: string, apiKey: string, fullURL?: boolean, authField?: AuthField }) => engine.fetchProviderModels(input))
   ipcMain.handle('sigma:set-fallback-model', (_event, id: string) => engine.setFallbackModel(id))
   ipcMain.handle('sigma:save-credentials', (_event, input: { authToken?: string, apiKey?: string, baseURL?: string }) => engine.saveCredentials(input))
   ipcMain.handle('sigma:resolve-permission', (_event, requestId: string, allow: boolean) => engine.resolvePermission(requestId, allow))
+  ipcMain.handle('sigma:resolve-choice', (_event, requestId: string, decision: ChoiceDecision) => engine.resolveChoice(requestId, decision))
   ipcMain.handle('sigma:resolve-auto-grant', (_event, requestId: string, allow: boolean, ttlMinutes?: number) => engine.resolveAutoModeGrant(requestId, allow, ttlMinutes))
   ipcMain.handle('sigma:persist', () => engine.persist())
   ipcMain.handle('sigma:run-command', (_event, raw: string) => engine.runCommand(raw))
@@ -238,6 +241,11 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
       content: content.slice(0, ATTACHMENT_MAX_CHARS),
     }
   })
+
+  // 粘贴/上传的图片与文件:落盘到当前会话记录目录下的 attachments,删除会话时一并清掉
+  ipcMain.handle('sigma:save-attachment', (_event, input: { name: string, mimeType: string, data: string }) =>
+    engine.saveAttachment(input))
+  ipcMain.handle('sigma:remove-attachment', (_event, path: string) => engine.removeAttachment(path))
 
   // 右侧工具栏:列出当前工作目录的文件树(跳过依赖/构建目录并限制节点数)
   ipcMain.handle('sigma:list-workspace-files', async () => {
