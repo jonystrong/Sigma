@@ -46,6 +46,10 @@ export interface AgentEngineOptions {
   memoryDir?: string
   /** 审计落盘根目录(默认 sessionsDir 的上一级,即 ~/.sigma) */
   auditDir?: string
+  /** 断点目录(默认 sessionsDir 同级的 checkpoints 目录) */
+  checkpointDir?: string
+  /** 链路追踪目录(默认 sessionsDir 同级的 traces 目录) */
+  traceDir?: string
 }
 
 export interface EngineSnapshot {
@@ -86,6 +90,8 @@ export type EngineEvent
     | { type: 'file-change', sessionId: string, toolUseId: string, change: import('../core/types').FileChange, at: number }
     | { type: 'notice', text: string, level: 'info' | 'warn' | 'error' }
     | { type: 'session-changed', sessionId: string, title?: string, messageCount: number, contextTokens: number }
+    /** 回合流水线快照(阶段 + 步骤状态 + 证据):UI 步骤时间线的唯一数据源 */
+    | { type: 'pipeline', sessionId: string, plan: import('../pipeline/types').TurnPlan }
     /** 当前查看的会话发生切换(渲染层据此切换显示视图,不影响后台会话运行) */
     | { type: 'focus-changed', sessionId: string }
     /** 并行会话的 busy 状态汇总发生变化(侧栏运行标记/并发上限提示用) */
@@ -93,7 +99,7 @@ export type EngineEvent
 
 export type SendMessageResult
   = | { ok: true, summary: TurnSummary }
-    | { ok: false, error: string, auth?: boolean, aborted?: boolean, limitReached?: boolean }
+    | { ok: false, error: string, auth?: boolean, aborted?: boolean, limitReached?: boolean, paused?: boolean, stale?: boolean }
 
 export interface SavedAttachment {
   path: string
@@ -143,8 +149,12 @@ export interface AgentEngine {
   onEvent: (listener: (event: EngineEvent) => void) => () => void
   /** 发送一条用户输入并跑完整回合(事件经 onEvent 流出,带 sessionId) */
   sendMessage: (text: string) => Promise<SendMessageResult>
-  /** 中断指定会话的回合(默认当前会话;半截回复按契约丢弃) */
-  abort: (sessionId?: string) => void
+  /** 中断指定会话的回合(默认当前会话):默认暂停并写断点,只在用户显式要求时丢弃 */
+  abort: (sessionId?: string, mode?: import('../pipeline/types').InterruptMode) => void
+  /** 从最近断点续跑(默认当前会话);断点与当前上下文对不上时拒绝并说明差异 */
+  resumeFromCheckpoint: (sessionId?: string) => Promise<SendMessageResult>
+  /** 全部会话的断点列表(新的在前) */
+  listCheckpoints: () => Promise<import('../pipeline/types').Checkpoint[]>
   /** 当前正在运行的会话 id 列表(并发上限用) */
   runningSessions: () => string[]
   /** 开新会话并立即落盘(旧会话文件保留);传 cwd 则先切到该工作目录 */

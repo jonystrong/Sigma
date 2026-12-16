@@ -56,4 +56,6 @@ export interface TurnSummary {
   usage: TokenUsage
   autoCompacted: boolean
   stoppedReason?: 'max_turns'
+  /** 用户中断:消息停在安全边界,断点由宿主(流水线)保存 */
+  interrupted?: 'paused'
 }

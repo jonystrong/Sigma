@@ -1,11 +1,17 @@
 import type { z } from 'zod'
 import type { Sensitivity } from '../governance/types'
 import type { PermissionMode } from '../permissions/types'
+import type { PlanBridge } from '../pipeline/types'
 
 export interface ToolContext {
   cwd: string
   signal?: AbortSignal
   env: Record<string, string>
+  /**
+   * 当前回合的计划桥:只有 plan_write 会用。
+   * 工具拿不到 controller,也就改不了断点与 trace。
+   */
+  plan?: PlanBridge
 }
 
 export interface ToolResult {

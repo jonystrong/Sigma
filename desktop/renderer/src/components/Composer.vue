@@ -34,6 +34,7 @@ import {
 import ChoiceDialog from './ChoiceDialog.vue'
 import GrantDialog from './GrantDialog.vue'
 import PermissionDialog from './PermissionDialog.vue'
+import StepTimeline from './StepTimeline.vue'
 
 /** 输入框最大高度:约 10 行,超出滚动 */
 const MAX_INPUT_HEIGHT = 240
@@ -257,6 +258,7 @@ onUnmounted(() => {
       {{ statusLine }}
     </div>
     <!-- 权限确认紧贴输入框上方,与输入区保持衔接 -->
+    <StepTimeline />
     <GrantDialog />
     <PermissionDialog />
     <ChoiceDialog />

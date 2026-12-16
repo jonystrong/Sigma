@@ -7,6 +7,7 @@ import type { AutoModeGrant } from '../governance/types'
 import type { ChoiceDecision, ChoiceRequest } from '../interaction/types'
 import type { ModelClient } from '../model/types'
 import type { PermissionMode, PermissionRequest } from '../permissions/types'
+import type { InterruptMode } from '../pipeline/types'
 import type { Session } from '../session/types'
 import type { ToolContext, ToolSpec } from '../tools/types'
 import type { FileChangeOp } from './file-changes'
@@ -18,6 +19,7 @@ import type {
   FileChangeRecord,
   ModelListInfo,
   SavedAttachment,
+  SendMessageResult,
 } from './types'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
@@ -30,7 +32,7 @@ import { COMMANDS, findCommand, parseCommand } from '../commands'
 import { DEFAULT_MAX_INPUT_TOKENS, DEFAULT_MAX_MESSAGES, ModelSummarizer } from '../compaction'
 import { HeuristicSummarizer } from '../compaction/heuristic'
 import { DEFAULT_MODEL_CANDIDATES, loadConfig, saveConfig } from '../config/store'
-import { runTurn } from '../core/loop'
+import { continueTurn, runTurn } from '../core/loop'
 import { UsageTracker } from '../core/usage'
 import { loadCredentials, saveCredentials as writeCredentialsFile } from '../credentials/store'
 import { atomicWriteFile } from '../fs/atomic'
@@ -39,6 +41,9 @@ import { createGate, isGrantActive } from '../governance/gate'
 import { connectMcpServer, parseMcpConfig } from '../mcp/client'
 import { FileMemoryStore } from '../memory/store'
 import { AnthropicClient, DEFAULT_MAX_TOKENS, DEFAULT_MODEL } from '../model/anthropic'
+import { checkResume, FileCheckpointStore } from '../pipeline/checkpoint'
+import { TurnController } from '../pipeline/controller'
+import { FileTraceSink } from '../pipeline/trace'
 import { buildSystemPrompt, gitBranch } from '../prompts/build'
 import { SYSTEM_PROMPT } from '../prompts/system'
 import { compressTitle, estimateTokens, groupSessionFile, isGroupSessionFile, listSessions, loadSessionFile, migrateSessionsToGroups, removeSessionById, saveSession, saveSessionAt, saveSessionToGroup, searchSessions } from '../session/store'
@@ -51,9 +56,11 @@ import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
+import { locatePathTool } from '../tools/locate-path'
 import { createMemoryReadTool } from '../tools/memory-read'
 import { createMemorySearchTool } from '../tools/memory-search'
 import { nodeReplTool } from '../tools/node-repl'
+import { planWriteTool } from '../tools/plan-write'
 import { readFileTool } from '../tools/read-file'
 import { ToolRegistry } from '../tools/registry'
 import { todoListTool, todoWriteTool } from '../tools/todo'
@@ -234,6 +241,10 @@ interface SessionRunner {
   permissioner: EnginePermissionPrompter
   chooser: EngineChoicePrompter
   deps: TurnDeps
+  /** 回合流水线:计划/阶段/断点/trace。跨回合保留,断点续跑要用同一份 */
+  pipeline: TurnController
+  /** 本次迭代已流出的半截文本(暂停时落进断点,不落进 messages) */
+  stream: { buffer: string }
   /** 会话恢复时的来源文件;组目录会话继续写回原目录,新建会话为空(=默认目录) */
   sessionFile?: string
 }
@@ -349,6 +360,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   const memoryDir = options.memoryDir ?? resolve(sessionsDir, '..', 'memory')
   /** 审计目录(权限/授权/移交/模式切换 append-only) */
   const auditDir = options.auditDir ?? resolve(sessionsDir, '..')
+  /** 断点目录(每会话一个 JSON,原子写) */
+  const checkpointDir = options.checkpointDir ?? resolve(sessionsDir, '..', 'checkpoints')
+  /** 链路追踪目录(每会话一个 jsonl,append-only) */
+  const traceDir = options.traceDir ?? resolve(sessionsDir, '..', 'traces')
 
   const { config, warning: configWarning } = await loadConfig(configPath)
   /** 已注册存在组目录会话的工作目录(config.json 的 sessionGroups) */
@@ -744,6 +759,12 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   registry.register(createMemorySearchTool(memory))
   registry.register(createMemoryReadTool(memory))
 
+  /** 断点层:每会话一个文件的原子写,续跑前用它做两道校验 */
+  const checkpoints = new FileCheckpointStore(checkpointDir)
+  /** 流水线工具:计划写入与四级定位。都是只读语义,不弹权限 */
+  registry.register(planWriteTool)
+  registry.register(locatePathTool)
+
   const systemPrompt = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
     cwd: currentCwd,
     toolNames: registry.names(),
@@ -788,7 +809,21 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   /** 构造一个会话 runner:独立的 session/tracker/context/deps,事件统一带 sessionId */
   const makeRunner = (session: Session): SessionRunner => {
     const tracker = new UsageTracker()
+    /** 流式半截文本:暂停时写进断点的 partial,让用户知道停在哪句话上 */
+    const stream = { buffer: '' }
     const context: ToolContext = { cwd: session.cwd ?? currentCwd, env: {}, signal: undefined }
+    const pipeline = new TurnController({
+      sessionId: session.id,
+      cwd: () => context.cwd,
+      checkpoints,
+      trace: new FileTraceSink(traceDir, session.id, (message) => {
+        emit({ type: 'notice', text: `[链路追踪写入失败] ${message}`, level: 'warn' })
+      }),
+      onPlan: (plan) => {
+        emit({ type: 'pipeline', sessionId: session.id, plan })
+      },
+    })
+    context.plan = pipeline
     const permissioner = new EnginePermissionPrompter(emit, session.id)
     const chooser = new EngineChoicePrompter(emit, session.id)
     const deps: TurnDeps = {
@@ -826,6 +861,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         },
       },
       onEvent: (event) => {
+        if (event.type === 'text_delta')
+          stream.buffer += event.text
         if (event.type === 'tool_result' && !event.isError) {
           const change = fileChangeFromMeta(event.meta)
           if (change) {
@@ -849,6 +886,19 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
         memory,
       },
+      lifecycle: {
+        shouldPause: () => pipeline.shouldPause(),
+        onIteration: (iteration) => {
+          stream.buffer = ''
+          pipeline.note('thinking', { iteration })
+        },
+        onToolStart: (name) => {
+          pipeline.note('tool', { stage: 'start', name })
+        },
+        onToolEnd: (name, isError) => {
+          pipeline.note('tool', { stage: 'end', name, isError })
+        },
+      },
     }
     return {
       id: session.id,
@@ -859,6 +909,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       permissioner,
       chooser,
       deps,
+      pipeline,
+      stream,
     }
   }
 
@@ -1056,6 +1108,156 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     ].join('\n')
   }
 
+  /** 发起新回合前的两道闸:同会话串行 + 全局并发上限 */
+  const guardNewTurn = (runner: SessionRunner): { ok: false, error: string, limitReached?: boolean } | null => {
+    if (runner.controller)
+      return { ok: false, error: '当前会话正在回复中,请等待完成或先中断' }
+    if (runningIds().length >= MAX_CONCURRENT_SESSIONS) {
+      const message = `最多同时进行 ${MAX_CONCURRENT_SESSIONS} 个会话,请等待或中断一个后再发起`
+      emit({ type: 'notice', text: message, level: 'warn' })
+      return { ok: false, error: message, limitReached: true }
+    }
+    return null
+  }
+
+  /**
+   * 中断收尾:暂停/取消都写断点(中断点可续跑),只有 discard 才丢内容。
+   * 关键约束:断点里的 messagesLength 必须等于当前消息数,续跑校验才过得去。
+   */
+  const settleInterrupt = async (runner: SessionRunner): Promise<SendMessageResult> => {
+    const mode = runner.pipeline.interrupted ?? 'pause'
+    // 暂停 = 还能接着跑:步骤停在"等用户",阶段原样保留,续跑从同一阶段接回
+    // 取消 = 本轮到此为止:没做完的步骤如实标失败/跳过,阶段推进到收尾
+    if (mode === 'pause') {
+      runner.pipeline.markWaitingStep()
+    }
+    else {
+      runner.pipeline.closeOpenSteps()
+      runner.pipeline.moveTo('verify-turn')
+    }
+    const text = runner.stream.buffer.trim()
+    const stepId = runner.pipeline.plan?.currentStepId
+    if (mode === 'discard') {
+      await runner.pipeline.clearCheckpoint()
+      emit({ type: 'notice', text: '已中断;本轮未完成的回复已丢弃', level: 'info' })
+      return { ok: false, error: '已中断', aborted: true }
+    }
+    const checkpoint = await runner.pipeline.saveCheckpoint(
+      runner.session.messages.length,
+      text && stepId
+        ? {
+            stepId,
+            text: text.slice(0, 4000),
+          }
+        : undefined,
+    )
+    if (mode === 'cancel') {
+      emit({
+        type: 'notice',
+        text: checkpoint
+          ? `已取消:本轮证据与链路都保留,断点已存(${checkpoint.phase})。需要时点"继续"从断点续跑`
+          : '已取消:本轮证据与链路都保留',
+        level: 'info',
+      })
+      return { ok: false, error: '已取消', aborted: true }
+    }
+    emit({
+      type: 'notice',
+      text: checkpoint
+        ? `已暂停:停在 ${checkpoint.phase}${checkpoint.stepId
+          ? ` / ${checkpoint.stepId}`
+          : ''},断点已保存。说"继续"从这里接着跑`
+        : '已暂停',
+      level: 'info',
+    })
+    return {
+      ok: false,
+      error: '已暂停',
+      aborted: true,
+      paused: true,
+    }
+  }
+
+  /**
+   * 回合执行外壳:abort 控制、busy/并发广播、中断收尾、兜底模型重试、落盘。
+   * 正常结束才清断点;中断一律先落断点再清暂停标记。
+   */
+  const driveTurn = async (
+    runner: SessionRunner,
+    run: () => Promise<TurnSummary>,
+  ): Promise<SendMessageResult> => {
+    const activeController = new AbortController()
+    runner.controller = activeController
+    runner.context.signal = activeController.signal
+    runner.stream.buffer = ''
+    emit({ type: 'busy', sessionId: runner.id, busy: true })
+    emitRunningSessions()
+    const baseLength = runner.session.messages.length
+    const originalModel = runner.deps.modelId
+
+    const runOnce = async (): Promise<TurnSummary> => {
+      const summary = await run()
+      emit({ type: 'turn-end', sessionId: runner.id, summary })
+      if (summary.interrupted)
+        return summary
+      runner.pipeline.moveTo('verify-turn')
+      await runner.pipeline.clearCheckpoint()
+      return summary
+    }
+
+    try {
+      let summary: TurnSummary
+      try {
+        summary = await runOnce()
+        if (summary.interrupted)
+          return await settleInterrupt(runner)
+        return { ok: true, summary }
+      }
+      catch (firstError) {
+        if (activeController.signal.aborted)
+          return await settleInterrupt(runner)
+        const message = firstError instanceof Error
+          ? firstError.message
+          : String(firstError)
+        const auth = /auth|api key|credentials|401/i.test(message)
+
+        // 默认兜底模型:非认证/非中断失败时,回滚本轮半截内容并自动重试一次
+        const fallback = getActiveProfile()?.fallbackModel
+        if (!auth && fallback && fallback !== runner.deps.modelId) {
+          emit({ type: 'notice', text: `主模型失败(${message.slice(0, 120)}),使用兜底模型 ${fallback} 重试`, level: 'warn' })
+          runner.session.messages.splice(baseLength)
+          runner.deps.modelId = fallback
+          try {
+            summary = await runOnce()
+            return { ok: true, summary }
+          }
+          finally {
+            runner.deps.modelId = originalModel
+          }
+        }
+
+        emit({
+          type: 'turn-error',
+          sessionId: runner.id,
+          message,
+          auth,
+        })
+        if (auth) {
+          emit({ type: 'notice', text: `认证失败:请在 ~/.sigma/credentials.json 写入 ${CREDENTIALS_EXAMPLE_HINT}`, level: 'warn' })
+        }
+        return { ok: false, error: message, auth }
+      }
+    }
+    finally {
+      runner.pipeline.clearPause()
+      runner.controller = null
+      runner.context.signal = undefined
+      emit({ type: 'busy', sessionId: runner.id, busy: false })
+      emitRunningSessions()
+      await persistRunner(runner)
+    }
+  }
+
   const engine: AgentEngine = {
     // 动态读取当前工作目录:切会话/切组后主进程的文件浏览与终端必须跟随新目录,
     // 不能用创建引擎时的初始 cwd(否则会一直指向旧会话目录)
@@ -1097,96 +1299,69 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     },
     async sendMessage(text) {
       const runner = runnerOf()
-      // 同一会话同时只允许一个回合;不同会话可并行
-      if (runner.controller)
-        return { ok: false, error: '当前会话正在回复中,请等待完成或先中断' }
-      // 全局并发上限:达到上限时拒绝新会话发起,但不影响已在运行的会话
-      if (runningIds().length >= MAX_CONCURRENT_SESSIONS) {
-        const message = `最多同时进行 ${MAX_CONCURRENT_SESSIONS} 个会话,请等待或中断一个后再发起`
-        emit({ type: 'notice', text: message, level: 'warn' })
-        return { ok: false, error: message, limitReached: true }
-      }
+      const rejection = guardNewTurn(runner)
+      if (rejection)
+        return rejection
 
+      // 先发用户消息再发流水线快照:UI 侧用户气泡必须排在计划面板前面
       emit({ type: 'user-message', sessionId: runner.id, text })
+      const plan = runner.pipeline.begin(text)
       // 首条用户消息压缩生成默认会话标题
       if (!runner.session.title) {
         runner.session.title = compressTitle(text)
         emitSessionChanged(runner)
       }
-      const activeController = new AbortController()
-      runner.controller = activeController
-      runner.context.signal = activeController.signal
-      emit({ type: 'busy', sessionId: runner.id, busy: true })
-      emitRunningSessions()
-      const baseLength = runner.session.messages.length
-      const originalModel = runner.deps.modelId
-
-      const runOnce = async (): Promise<TurnSummary> => {
-        const summary = await runTurn(runner.session, text, runner.deps)
-        emit({ type: 'turn-end', sessionId: runner.id, summary })
-        return summary
+      if (plan.brief.ambiguities.length > 0) {
+        emit({
+          type: 'notice',
+          text: `诉求可能不完整:${plan.brief.ambiguities.join(';')}。先按当前理解推进,等你补充再修正`,
+          level: 'warn',
+        })
       }
 
-      try {
-        let summary: TurnSummary
-        try {
-          summary = await runOnce()
-          return { ok: true, summary }
-        }
-        catch (firstError) {
-          if (activeController.signal.aborted) {
-            emit({ type: 'notice', text: '已中断;本轮未完成的回复已丢弃', level: 'info' })
-            return { ok: false, error: '已中断', aborted: true }
-          }
-          const message = firstError instanceof Error
-            ? firstError.message
-            : String(firstError)
-          const auth = /auth|api key|credentials|401/i.test(message)
-
-          // 默认兜底模型:非认证/非中断失败时,回滚本轮半截内容并自动重试一次
-          const fallback = getActiveProfile()?.fallbackModel
-          if (!auth && fallback && fallback !== runner.deps.modelId) {
-            emit({ type: 'notice', text: `主模型失败(${message.slice(0, 120)}),使用兜底模型 ${fallback} 重试`, level: 'warn' })
-            runner.session.messages.splice(baseLength)
-            runner.deps.modelId = fallback
-            try {
-              summary = await runOnce()
-              return { ok: true, summary }
-            }
-            finally {
-              runner.deps.modelId = originalModel
-            }
-          }
-
-          emit({
-            type: 'turn-error',
-            sessionId: runner.id,
-            message,
-            auth,
-          })
-          if (auth) {
-            emit({ type: 'notice', text: `认证失败:请在 ~/.sigma/credentials.json 写入 ${CREDENTIALS_EXAMPLE_HINT}`, level: 'warn' })
-          }
-          return { ok: false, error: message, auth }
-        }
-      }
-      finally {
-        runner.controller = null
-        runner.context.signal = undefined
-        emit({ type: 'busy', sessionId: runner.id, busy: false })
-        emitRunningSessions()
-        await persistRunner(runner)
-      }
+      return driveTurn(runner, () => runTurn(runner.session, text, runner.deps))
     },
-    abort(sessionId?: string) {
+    async resumeFromCheckpoint(sessionId?: string) {
+      const runner = runnerOf(sessionId)
+      const rejection = guardNewTurn(runner)
+      if (rejection)
+        return rejection
+      const checkpoint = await checkpoints.load(runner.id)
+      if (!checkpoint) {
+        emit({ type: 'notice', text: '当前会话没有可续跑的断点', level: 'info' })
+        return { ok: false, error: '没有可续跑的断点' }
+      }
+      const verdict = checkResume(checkpoint, checkpoint.plan ?? null, runner.session.messages.length)
+      if (!verdict.ok) {
+        emit({
+          type: 'notice',
+          text: `断点不可用:${verdict.reason}。可选:从当前上下文继续说,或丢掉断点重来`,
+          level: 'warn',
+        })
+        return { ok: false, error: verdict.reason, stale: true }
+      }
+
+      const plan = runner.pipeline.restore(checkpoint)
+      const done = plan.steps.filter(step => step.status === 'done').length
+      emit({
+        type: 'notice',
+        text: `从断点续跑:${plan.phase},步骤 ${done}/${plan.steps.length} 已完成`,
+        level: 'info',
+      })
+      return driveTurn(runner, () => continueTurn(runner.session, runner.deps))
+    },
+    abort(sessionId?: string, mode: InterruptMode = 'pause') {
       const runner = runners.get(sessionId ?? activeId)
       if (!runner?.controller)
         return
+      // 先立暂停标记再打断流:loop 在安全边界看到标记就会按暂停收尾
+      runner.pipeline.requestPause(mode)
       runner.controller.abort()
       runner.permissioner.cancelAll()
       runner.chooser.cancelAll()
     },
     runningSessions: () => runningIds(),
+    listCheckpoints: () => checkpoints.list(),
     async newSession(cwd) {
       // 新组:先切目录,新会话才归属该目录;不影响其他正在运行的会话
       if (cwd && resolve(cwd) !== currentCwd)

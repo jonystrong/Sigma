@@ -136,3 +136,12 @@
 - **C3 / C4 仍空白**:七阶段流水线、checkpoint/pause/resume、步骤时间线均未实现;`abort` 语义仍是"丢弃半截回复"。文档与界面不得声称支持断点续跑。
 - 测试:新增 `governance/*.test.ts`(31 例)与 `memory/store.test.ts`(6 例),压缩测试改为断言 archive-first 顺序与失败不压缩;全量 233 例中 4 例为本机缺 bash 的既有环境性失败,无新增失败。
 - 落点表见 skill §14。
+
+## 实施进展(v5,2026-12-16,`iteration` 分支)
+
+G3 落地,`iteration` 先 `git merge main`(fast-forward 到 `7110406`,带入 `ask_user` 多方案通道)再开发。skill 升至 v5。
+
+- **C3 主体闭合**:新增 `src/pipeline/{types,brief,locate,checkpoint,trace,controller}.ts`。`TurnController` 管七阶段与步骤状态,`begin(userInput)` 产 `TurnPlan`(≤12 步,每步 `doneWhen` 必填),每阶段/步骤/工具写 trace。新增两个工具:`plan_write`(模型写计划与证据)、`locate_path`(四级定位,回 `level`+`candidates`+人话 `summary`)。系统提示词加"执行流水线"六条,模型不再徒手猜路径。**仍缺**:capability 探测的机器证据(目前只是提示词要求,没有 `capability` 阶段产物)、`resolveSuspended`(挂起项还不会在后续步骤被自动引用,只落 trace)。
+- **C4 闭合**:`abort(sessionId?, mode)` 三态(pause/cancel/discard);pause 写 `~/.sigma/checkpoints/<sid>.json`(含 `plan` 快照,原子写)、步骤置 `waiting-user`、不推进阶段、不压缩;`resumeFromCheckpoint()` 走 `checkResume`(`messagesLength` 前缀 + `planHash`)后复用同一个 `continueTurn` 续跑,`done` 步骤不重跑;trace 落 `~/.sigma/traces/<sid>.jsonl`。桌面端 `StepTimeline.vue` 展示阶段/步骤/状态,`waiting-user` 时给"继续执行 / 放弃断点"两个按钮。**限定**:终端版(`src/cli/main.tsx`)仍是无流水线路径,Ctrl+C 只 `abort()`,不支持续跑。
+- **仍未做(G4)**:`verify-step`(语法 + `doneWhen` 两层)、`verify-turn`(`TurnVerdict` 与原始 message 的 acceptance 逐条比对)、`escalate` 收口(目前"仍有幻觉交用户"只靠提示词 + `ask_user`,没有强制出口)。
+- 测试:新增 `pipeline/{brief,locate,checkpoint,controller}.test.ts`(26 例)+ `loop.test.ts` 暂停与续跑 2 例;全量 289 例中 287 通过,2 例为本机缺 bash 的既有环境性失败,无新增失败。`typecheck` / `typecheck:desktop` / `lint` / `knip` 全绿。

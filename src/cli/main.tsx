@@ -30,6 +30,7 @@ import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
+import { locatePathTool } from '../tools/locate-path'
 import { createMemoryReadTool } from '../tools/memory-read'
 import { createMemorySearchTool } from '../tools/memory-search'
 import { nodeReplTool } from '../tools/node-repl'
@@ -271,6 +272,8 @@ async function main(): Promise<void> {
   registry.register(createToolSearchTool(registry))
   registry.register(createMemorySearchTool(memory))
   registry.register(createMemoryReadTool(memory))
+  // 四级定位在终端同样可用;计划写入依赖回合流水线,终端版暂不注册
+  registry.register(locatePathTool)
   deps.system = await buildSystemPrompt({
     cwd: context.cwd,
     toolNames: registry.names(),

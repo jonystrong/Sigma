@@ -1,4 +1,5 @@
-import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary } from './sigma'
+import type { InterruptMode } from '../../../src/pipeline/types'
+import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary, TurnPlan } from './sigma'
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
@@ -64,6 +65,8 @@ export interface SigmaState {
   choice: { requestId: string, request: ChoiceRequest } | null
   /** 全自动授权申请:用户点"同意"才真正放开,拒绝则模式保持不变 */
   grant: { requestId: string, detail: GrantRequestDetail } | null
+  /** 当前回合的流水线快照(阶段 + 步骤状态):步骤时间线的数据源 */
+  pipeline: TurnPlan | null
   notices: Notice[]
   setupNeeded: boolean
   sidebarVisible: boolean
@@ -126,6 +129,8 @@ interface SessionView {
   choice: { requestId: string, request: ChoiceRequest } | null
   totals: { inputTokens: number, outputTokens: number }
   pendingTurn: number | null
+  /** 该会话最近的流水线快照:后台会话也留着,切回时直接可见 */
+  pipeline: TurnPlan | null
 }
 
 export const state = reactive<SigmaState>({
@@ -138,6 +143,7 @@ export const state = reactive<SigmaState>({
   permission: null,
   choice: null,
   grant: null,
+  pipeline: null,
   notices: [],
   setupNeeded: false,
   sidebarVisible: true,
@@ -239,6 +245,7 @@ function blankView(): SessionView {
     choice: null,
     totals: { inputTokens: 0, outputTokens: 0 },
     pendingTurn: null,
+    pipeline: null,
   }
 }
 
@@ -1001,6 +1008,8 @@ function focusView(sessionId: string): void {
   state.fileChanges = [
     ...changesOf(sessionId),
   ]
+  // 步骤时间线同样按会话切:后台会话的计划不该显示在当前对话上
+  state.pipeline = sessionViews.get(sessionId)?.pipeline ?? null
   // 变更记录按会话取:命中缓存零开销,未命中从引擎装载
   void restoreFileChanges(sessionId)
   disarmRemoveSession()
@@ -1107,6 +1116,14 @@ function handleEvent(event: EngineEvent): void {
     case 'grant-request':
       state.grant = { requestId: event.requestId, detail: event.detail }
       break
+    case 'pipeline': {
+      // 流水线快照:当前会话即时刷新步骤面板,后台会话只进缓存
+      const view = viewOf(event.sessionId)
+      view.pipeline = event.plan
+      if (event.sessionId === currentSessionId())
+        state.pipeline = event.plan
+      break
+    }
   }
 }
 
@@ -1203,10 +1220,24 @@ export async function sendMessage(text: string): Promise<void> {
 }
 
 /** 中断指定会话的回合(默认当前显示会话);中断后台会话不影响其他会话 */
-export async function abortSession(sessionId?: string): Promise<void> {
+export async function abortSession(sessionId?: string, mode: InterruptMode = 'pause'): Promise<void> {
   const id = sessionId ?? currentSessionId()
   try {
-    await sigma().abort(id)
+    await sigma().abort(id, mode)
+  }
+  catch (error) {
+    pushError(error instanceof Error
+      ? error.message
+      : String(error))
+  }
+}
+
+/** 从断点续跑当前会话;断点过期时引擎会拒绝并说明差异,这里只负责提示 */
+export async function resumeSessionTurn(): Promise<void> {
+  try {
+    const result = await sigma().resumeFromCheckpoint()
+    if (!result.ok && result.stale)
+      pushNotice('warn', `断点无法直接续跑:${result.error}`)
   }
   catch (error) {
     pushError(error instanceof Error

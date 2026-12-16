@@ -2,6 +2,7 @@ import type { WebContents } from 'electron'
 import type { AgentEngine, AuthField, EngineEvent, GroupMeta } from '../../src/agent/types'
 import type { ChoiceDecision } from '../../src/interaction/types'
 import type { PermissionMode } from '../../src/permissions/types'
+import type { InterruptMode } from '../../src/pipeline/types'
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
@@ -141,7 +142,9 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
 
   ipcMain.handle('sigma:snapshot', (_event, sessionId?: string) => engine.snapshot(sessionId))
   ipcMain.handle('sigma:send', (_event, text: string) => engine.sendMessage(text))
-  ipcMain.handle('sigma:abort', (_event, sessionId?: string) => engine.abort(sessionId))
+  ipcMain.handle('sigma:abort', (_event, sessionId?: string, mode?: InterruptMode) => engine.abort(sessionId, mode))
+  ipcMain.handle('sigma:resume-checkpoint', (_event, sessionId?: string) => engine.resumeFromCheckpoint(sessionId))
+  ipcMain.handle('sigma:list-checkpoints', () => engine.listCheckpoints())
   ipcMain.handle('sigma:running-sessions', () => engine.runningSessions())
   ipcMain.handle('sigma:new-session', (_event, cwd?: string) => engine.newSession(cwd))
   ipcMain.handle('sigma:list-sessions', () => engine.listSessions())

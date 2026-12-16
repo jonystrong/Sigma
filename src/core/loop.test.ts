@@ -13,7 +13,7 @@ import { createSession } from '../session/types'
 import { askUserTool } from '../tools/ask-user'
 import { echoTool } from '../tools/echo'
 import { defineTool, ToolRegistry } from '../tools/registry'
-import { runTurn } from './loop'
+import { continueTurn, runTurn } from './loop'
 import { UsageTracker } from './usage'
 
 type ToolResultBlock = Extract<ContentBlock, { type: 'tool_result' }>
@@ -594,5 +594,60 @@ describe('runTurn', () => {
     const block = session.messages[2]?.content[0] as ToolResultBlock
     expect(block.isError).toBe(true)
     expect(JSON.parse(block.output)).toMatchObject({ error: 'choice_channel_missing' })
+  })
+})
+
+describe('暂停与断点续跑', () => {
+  it('在两批工具之间暂停,并给未执行的调用补配对结果', async () => {
+    const { session, deps } = setup({
+      script: [
+        {
+          toolUse: {
+            id: 'w1',
+            name: 'writer',
+            input: { path: 'a.txt' },
+          },
+        },
+        {
+          toolUse: {
+            id: 'w2',
+            name: 'writer',
+            input: { path: 'b.txt' },
+          },
+        },
+      ],
+      tools: makeRegistry(writerTool),
+    })
+
+    // 第一次工具执行后立刻请求暂停:第二个调用必须补一条"未执行"结果
+    let calls = 0
+    deps.lifecycle = {
+      shouldPause: () => {
+        calls++
+        return calls > 1
+      },
+    }
+
+    const summary = await runTurn(session, '写两个文件', deps)
+
+    expect(summary.interrupted).toBe('paused')
+    const last = session.messages[session.messages.length - 1]
+    const block = last?.content[0] as ToolResultBlock
+    expect(last?.role).toBe('user')
+    expect(JSON.parse(block.output)).toMatchObject({ status: 'interrupted_by_user' })
+  })
+
+  it('continueTurn 不在 messages 里重复追加用户消息', async () => {
+    const { session, deps } = setup({
+      script: [
+        { text: '先做一半' },
+      ],
+    })
+
+    const summary = await continueTurn(session, deps)
+
+    expect(summary.interrupted).toBeUndefined()
+    expect(session.messages).toHaveLength(1)
+    expect(session.messages[0]?.role).toBe('assistant')
   })
 })

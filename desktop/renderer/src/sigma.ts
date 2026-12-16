@@ -5,6 +5,7 @@
 import type { AuthField, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, ModelListInfo, ModelProfile, ModelProfilesInfo, UpstreamFormat } from '../../../src/agent/types'
 import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
+import type { Checkpoint, InterruptMode, TurnPlan } from '../../../src/pipeline/types'
 import type { SessionSearchHit, SessionSummary } from '../../../src/session/store'
 import type { EngineTurn } from '../../../src/session/turns'
 
@@ -27,8 +28,11 @@ export type {
   PermissionRequest,
   SessionSearchHit,
   SessionSummary,
+  TurnPlan,
   UpstreamFormat,
 }
+
+export type { TurnPlan } from '../../../src/pipeline/types'
 
 /** 文件选择器返回的单个文件(仅路径与文件名) */
 export interface PickedFile {
@@ -108,7 +112,10 @@ export type { FileChangeRecord }
 export interface SigmaBridge {
   snapshot: (sessionId?: string) => Promise<EngineSnapshot>
   send: (text: string) => Promise<SendMessageResult>
-  abort: (sessionId?: string) => Promise<void>
+  abort: (sessionId?: string, mode?: InterruptMode) => Promise<void>
+  /** 从断点续跑:断点与当前上下文对不上时返回 stale,由用户决定下一步 */
+  resumeFromCheckpoint: (sessionId?: string) => Promise<SendMessageResult>
+  listCheckpoints: () => Promise<Checkpoint[]>
   runningSessions: () => Promise<string[]>
   newSession: (cwd?: string) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>

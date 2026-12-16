@@ -4,7 +4,9 @@ import { contextBridge, ipcRenderer } from 'electron'
 const bridge = {
   snapshot: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:snapshot', sessionId),
   send: (text: string): Promise<unknown> => ipcRenderer.invoke('sigma:send', text),
-  abort: (sessionId?: string): Promise<void> => ipcRenderer.invoke('sigma:abort', sessionId),
+  abort: (sessionId?: string, mode?: 'pause' | 'cancel' | 'discard'): Promise<void> => ipcRenderer.invoke('sigma:abort', sessionId, mode),
+  resumeFromCheckpoint: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:resume-checkpoint', sessionId),
+  listCheckpoints: (): Promise<unknown> => ipcRenderer.invoke('sigma:list-checkpoints'),
   runningSessions: (): Promise<unknown> => ipcRenderer.invoke('sigma:running-sessions'),
   newSession: (cwd?: string): Promise<void> => ipcRenderer.invoke('sigma:new-session', cwd),
   listSessions: (): Promise<unknown> => ipcRenderer.invoke('sigma:list-sessions'),
