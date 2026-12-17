@@ -117,7 +117,7 @@ export interface SigmaBridge {
   resumeFromCheckpoint: (sessionId?: string) => Promise<SendMessageResult>
   listCheckpoints: () => Promise<Checkpoint[]>
   runningSessions: () => Promise<string[]>
-  newSession: (cwd?: string) => Promise<void>
+  newSession: (cwd?: string | null) => Promise<void>
   listSessions: () => Promise<SessionSummary[]>
   history: (sessionId?: string) => Promise<AgentMessage[]>
   listTurns: (sessionId?: string) => Promise<EngineTurn[]>

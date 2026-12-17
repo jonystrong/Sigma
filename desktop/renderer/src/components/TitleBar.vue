@@ -66,7 +66,6 @@ onUnmounted(() => {
         <span class="session-title" :title="`会话 ${state.snapshot?.sessionId ?? ''}`">
           {{ sessionTitle }}
         </span>
-        <span v-if="state.snapshot && state.snapshot.branch !== '-'" class="branch">{{ state.snapshot.branch }}</span>
         <span class="tb-item">
           <button class="bar-btn text" title="编辑" @click.stop="toggleEditMenu">
             编辑
@@ -211,15 +210,6 @@ onUnmounted(() => {
   font-size: 14px;
   font-weight: 700;
   color: var(--accent);
-}
-
-.branch {
-  padding: 1px 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--dim);
 }
 
 /* 顶栏按钮:透明底、圆角、只在 hover/展开时出现色块 */

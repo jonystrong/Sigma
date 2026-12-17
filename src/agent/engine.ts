@@ -1433,7 +1433,11 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       // 新组:先切目录,新会话才归属该目录;不影响其他正在运行的会话
       if (cwd && resolve(cwd) !== currentCwd)
         await applyCwd(cwd)
-      const runner = await makeRunner(createSession(currentCwd))
+      // cwd 为 null 建不分组常规会话:不绑目录、落默认 sessions 目录,也不动当前工作目录
+      const sessionCwd = cwd === null
+        ? undefined
+        : currentCwd
+      const runner = await makeRunner(createSession(sessionCwd))
       runners.set(runner.id, runner)
       activeId = runner.id
       emitSessionChanged(runner)
@@ -1577,7 +1581,6 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       if (runner.session.cwd && resolve(runner.session.cwd) !== currentCwd) {
         try {
           await applyCwd(runner.session.cwd)
-          emit({ type: 'notice', text: `已切回会话目录:${currentCwd}`, level: 'info' })
         }
         catch {
           emit({ type: 'notice', text: `会话目录不可用:${runner.session.cwd},仍按当前目录继续`, level: 'warn' })

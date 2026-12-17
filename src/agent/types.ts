@@ -163,8 +163,8 @@ export interface AgentEngine {
   listCheckpoints: () => Promise<import('../pipeline/types').Checkpoint[]>
   /** 当前正在运行的会话 id 列表(并发上限用) */
   runningSessions: () => string[]
-  /** 开新会话并立即落盘(旧会话文件保留);传 cwd 则先切到该工作目录 */
-  newSession: (cwd?: string) => Promise<void>
+  /** 开新会话并立即落盘(旧会话文件保留);传 cwd 则先切到该工作目录,传 null 建不绑目录的常规会话 */
+  newSession: (cwd?: string | null) => Promise<void>
   /** 恢复历史会话(消息与用量一并重建) */
   resumeSession: (id: string) => Promise<void>
   /** 删除历史会话文件;删除当前会话会自动重置为新会话 */

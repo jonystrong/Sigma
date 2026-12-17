@@ -333,7 +333,7 @@ export interface SessionGroup {
 /** 取路径最后一段做显示名(渲染层不引 node:path,手动切分) */
 function folderLabel(cwd: string): string {
   if (!cwd)
-    return '未记录目录'
+    return '常规会话'
   const parts = cwd.split(/[\\/]+/).filter(Boolean)
   return parts.at(-1) ?? cwd
 }
@@ -1446,7 +1446,7 @@ export async function abort(): Promise<void> {
   await sigma().abort()
 }
 
-export async function newSession(cwd?: string): Promise<void> {
+export async function newSession(cwd?: string | null): Promise<void> {
   try {
     await sigma().newSession(cwd)
   }

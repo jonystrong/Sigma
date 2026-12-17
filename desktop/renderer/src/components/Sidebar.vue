@@ -41,7 +41,7 @@ function resetWidth(): void {
   persistSidebarWidth()
 }
 
-/** 新建下拉:新建会话(当前目录)/ 新建组(选工作目录) */
+/** 新建下拉:新建会话(常规·不分组)/ 新建组(选工作目录) */
 const newMenuOpen = ref(false)
 
 function toggleNewMenu(): void {
@@ -50,12 +50,18 @@ function toggleNewMenu(): void {
 
 function createSession(): void {
   newMenuOpen.value = false
-  void newSession()
+  void newSession(null)
 }
 
 function createGroup(): void {
   newMenuOpen.value = false
   void newGroup()
+}
+
+/** 组内新建会话:有目录的组在该目录下建;常规会话组(无目录)建不分组会话 */
+async function newSessionInGroup(group: SessionGroup): Promise<void> {
+  closeMenu()
+  await newSession(group.cwd || null)
 }
 
 function onDocClick(): void {
@@ -138,7 +144,7 @@ function closeMenu(): void {
 function openGroupMenu(e: MouseEvent, group: SessionGroup): void {
   e.preventDefault()
   const width = 168
-  const height = 164
+  const height = 198
   menu.value = {
     group,
     x: Math.min(e.clientX, window.innerWidth - width - 8),
@@ -234,7 +240,7 @@ async function confirmRemoveGroup(): Promise<void> {
         <div v-if="newMenuOpen" class="menu">
           <button class="menu-item" @click="createSession">
             <span>新建会话</span>
-            <span class="menu-hint">当前目录</span>
+            <span class="menu-hint">常规会话·不分组</span>
           </button>
           <button class="menu-item" @click="createGroup">
             <span>新建组</span>
@@ -252,7 +258,7 @@ async function confirmRemoveGroup(): Promise<void> {
         <div
           class="group-head"
           :class="{ current: isCurrentGroup(g), collapsed: isGroupCollapsed(g.cwd) }"
-          :title="g.cwd || '早期会话未记录工作目录'"
+          :title="g.cwd || '不绑定工作目录的常规会话'"
           @click="toggleGroupCollapsed(g.cwd)"
           @contextmenu="openGroupMenu($event, g)"
         >
@@ -337,6 +343,9 @@ async function confirmRemoveGroup(): Promise<void> {
       :style="{ left: `${menu.x}px`, top: `${menu.y}px` }"
       @click.stop
     >
+      <button class="ctx-item" @click="newSessionInGroup(menu.group)">
+        新建会话
+      </button>
       <button class="ctx-item" @click="startRename(menu.group)">
         编辑组名
       </button>

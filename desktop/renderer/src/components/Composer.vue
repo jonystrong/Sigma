@@ -288,6 +288,15 @@ onUnmounted(() => {
         </span>
       </div>
       <div class="toolbar">
+        <span v-if="state.snapshot && state.snapshot.branch !== '-'" class="branch">
+          <svg class="branch-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M9.5 3.25a2.25 2.25 0 1 1 3 2.122V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.128a2.251 2.251 0 1 1-1.5 0V5.372a2.25 2.25 0 1 1 1.5 0v1.836A2.493 2.493 0 0 1 6 7h4a1 1 0 0 0 1-1v-.628A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"
+            />
+          </svg>
+          {{ state.snapshot.branch }}
+        </span>
         <span class="tb-item">
           <button class="tb-btn icon" title="添加" @click.stop="toggleMenu('add')">＋</button>
           <div v-if="openMenu === 'add'" class="menu">
@@ -460,6 +469,27 @@ onUnmounted(() => {
 .tb-item {
   position: relative;
   display: inline-flex;
+}
+
+.branch {
+  flex-shrink: 0;
+  max-width: 160px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--dim);
+}
+
+.branch-icon {
+  flex-shrink: 0;
+  opacity: 0.85;
 }
 
 .menu {
