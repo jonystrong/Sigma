@@ -1527,9 +1527,9 @@ export async function resumeSession(id: string): Promise<void> {
   }
 }
 
-/** 会话撤回:引擎回滚本次会话的全部文件修改并删除会话,当前会话随后重置为新会话 */
+/** 轮次撤销:引擎回滚该轮的文件修改并从会话中删除该轮消息;会话与其余轮次保留 */
 export async function rewindTurn(index: number): Promise<void> {
-  const removedId = currentSessionId()
+  const id = currentSessionId()
   try {
     await sigma().rewindToTurn(index)
   }
@@ -1539,18 +1539,20 @@ export async function rewindTurn(index: number): Promise<void> {
       : String(error))
     return
   }
-  // 会话已删除:清理它的视图与变更缓存,避免旧 diff/旧日志残留或切回已删会话
-  sessionViews.delete(removedId)
-  fileChangeCache.delete(removedId)
+  // 会话保留但内容已变:丢弃该会话的视图与变更缓存,强制从引擎重载日志与 diff 列表
+  sessionViews.delete(id)
+  fileChangeCache.delete(id)
   for (const key of [
     ...fileChangeToolIds.keys(),
   ]) {
-    if (key.startsWith(`${removedId}:`))
+    if (key.startsWith(`${id}:`))
       fileChangeToolIds.delete(key)
   }
   await refreshSessions()
+  await loadHistory(id)
+  void refreshTurns(id)
   await refreshSnapshot()
-  // focus-changed 事件负责切换到重置后的新会话并装载历史;若事件晚于这里到达也无妨
+  void restoreFileChanges(id)
 }
 
 /** 从某轮签出分支:引擎仅保留该轮及之后对话,之前记忆压缩为摘要并截断,随后切换过去 */

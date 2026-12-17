@@ -178,7 +178,7 @@ export interface AgentEngine {
   history: (sessionId?: string) => AgentMessage[]
   /** 指定会话(默认当前)的轮次列表(锚点大纲/撤回/分支的依据) */
   listTurns: (sessionId?: string) => EngineTurn[]
-  /** 会话撤回:回滚当前会话的全部文件修改并删除该会话(轮次用于校验操作目标) */
+  /** 撤销当前会话的第 index 轮:回滚该轮的文件修改并从会话中删除该轮消息(会话与其余轮次保留) */
   rewindToTurn: (index: number) => Promise<void>
   /** 从第 index 轮签出分支:仅保留该轮及之后的对话,之前的消息归档压缩为摘要并截断 */
   forkFromTurn: (index: number) => Promise<void>

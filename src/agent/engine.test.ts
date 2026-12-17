@@ -1078,7 +1078,7 @@ describe('agentEngine session title', () => {
 })
 
 describe('agentEngine rewind and fork', () => {
-  it('rewinds the whole session: rolls back every file change and deletes the session', async () => {
+  it('rewinds a single turn: rolls back only that turn\'s changes and keeps the session and other turns', async () => {
     const { engine, events, dir } = await makeEngine(
       [
         {
@@ -1111,31 +1111,38 @@ describe('agentEngine rewind and fork', () => {
     await engine.sendMessage('写文件')
     await engine.sendMessage('再改一次')
     expect(await engine.listFileChanges()).toHaveLength(2)
-    const oldId = engine.snapshot().sessionId
+    const id = engine.snapshot().sessionId
     expect(await readFile(join(dir, 'created.txt'), 'utf8')).toBe('hello')
     expect(await readFile(join(dir, 'existing.txt'), 'utf8')).toBe('changed-2')
 
     await engine.rewindToTurn(2)
 
-    const snap = engine.snapshot()
-    expect(snap.sessionId).not.toBe(oldId)
-    expect(snap.messageCount).toBe(0)
-    expect(snap.title).toBeUndefined()
+    // 会话保留:仅删除第 2 轮的消息
+    expect(engine.snapshot().sessionId).toBe(id)
+    expect(engine.snapshot().messageCount).toBe(5)
+    expect(engine.listTurns().map(t => t.index)).toEqual([1])
+    // 只回滚第 2 轮的修改:existing.txt 回到第 2 轮编辑前(即第 1 轮后)的内容,第 1 轮的修改保留
+    expect(await readFile(join(dir, 'created.txt'), 'utf8')).toBe('hello')
+    expect(await readFile(join(dir, 'existing.txt'), 'utf8')).toBe('changed-1')
+    // 变更记录只剩第 1 轮的操作,会话文件仍在
+    const changes = await engine.listFileChanges()
+    expect(changes.map(item => basename(item.path)).sort()).toEqual(['created.txt', 'existing.txt'])
+    expect(changes.find(item => basename(item.path) === 'existing.txt')).toMatchObject({ before: 'original', after: 'changed-1' })
+    expect(JSON.parse(await readFile(join(dir, '..', 'changes', `${id}.ops.json`), 'utf8'))).toHaveLength(2)
+    const notice = events.filter(e => e.type === 'notice').at(-1)
+    expect(notice && notice.type === 'notice' && notice.text).toContain('已撤销第 2 轮')
+
+    // 再撤销第 1 轮:文件回到会话开始前,会话本身仍保留
+    await engine.rewindToTurn(1)
+    expect(engine.snapshot().sessionId).toBe(id)
+    expect(engine.snapshot().messageCount).toBe(0)
     expect(engine.listTurns()).toEqual([])
-    // 新建文件删除、修改文件恢复到会话开始前的内容
     expect(await readFile(join(dir, 'created.txt'), 'utf8').catch(() => null)).toBeNull()
     expect(await readFile(join(dir, 'existing.txt'), 'utf8')).toBe('original')
-    // 本次会话及其变更记录一并删除
-    expect(await readFile(join(dir, `${oldId}.json`), 'utf8').catch(() => null)).toBeNull()
-    expect(await readFile(join(dir, '..', 'changes', `${oldId}.json`), 'utf8').catch(() => null)).toBeNull()
-    expect((await engine.listSessions()).some(s => s.id === oldId)).toBe(false)
     expect(await engine.listFileChanges()).toEqual([])
-    const changed = events.filter(e => e.type === 'session-changed').at(-1)
-    expect(changed && changed.type === 'session-changed' && changed.sessionId).toBe(snap.sessionId)
-    const focused = events.filter(e => e.type === 'focus-changed').at(-1)
-    expect(focused && focused.type === 'focus-changed' && focused.sessionId).toBe(snap.sessionId)
-    const notice = events.filter(e => e.type === 'notice').at(-1)
-    expect(notice && notice.type === 'notice' && notice.text).toContain('回滚 2 个文件')
+    expect(await readFile(join(dir, `${id}.json`), 'utf8')).toBeTruthy()
+    const finalNotice = events.filter(e => e.type === 'notice').at(-1)
+    expect(finalNotice && finalNotice.type === 'notice' && finalNotice.text).toContain('已撤销第 1 轮')
   })
 
   it('rejects out-of-range rewind indices', async () => {
@@ -1249,7 +1256,7 @@ describe('agentEngine rewind and fork', () => {
     expect(engine.history().at(-1)?.content[0]).toMatchObject({ text: '第一答' })
   })
 
-  it('rewinding a fork rolls back every change in its conversation window, not only its own session records', async () => {
+  it('rewinding a turn in a fork rolls back only that turn, keeping inherited changes of earlier turns', async () => {
     const { engine, dir } = await makeEngine(
       [
         {
@@ -1316,16 +1323,23 @@ describe('agentEngine rewind and fork', () => {
     await engine.sendMessage('第三问')
     expect(await engine.listFileChanges()).toHaveLength(2)
 
-    await engine.rewindToTurn(1)
+    // 只撤销 fork 里的第 2 轮(第三问):created.txt 回到第三问之前的内容 'two'
+    await engine.rewindToTurn(2)
 
-    // 回滚整个会话窗口:窗口内对 created.txt 的修改恢复为窗口开始前(第 1 轮之后)的内容,
-    // 窗口内新建的 other.txt 被删除;而不是只回滚签出之后 w4 的改动
-    expect(await readFile(join(dir, 'created.txt'), 'utf8').catch(() => null)).toBe('one')
-    expect(await readFile(join(dir, 'other.txt'), 'utf8').catch(() => null)).toBeNull()
-    // 源会话与会话窗口之外的记录不受影响
+    expect(engine.snapshot().sessionId).toBe(forkId)
+    expect(engine.snapshot().messageCount).toBe(6)
+    expect(await readFile(join(dir, 'created.txt'), 'utf8')).toBe('two')
+    expect(await readFile(join(dir, 'other.txt'), 'utf8')).toBe('new-file')
+    // 第 1 轮(继承自源会话)的变更记录保留
+    const changes = await engine.listFileChanges()
+    expect(changes.map(pathOf).sort()).toEqual(['created.txt', 'other.txt'])
+    expect(changes.find(item => pathOf(item) === 'created.txt')).toMatchObject({
+      before: 'one',
+      after: 'two',
+    })
+    // 源会话不受影响
     const sessions = await engine.listSessions()
     expect(sessions.some(item => item.id === sourceId)).toBe(true)
-    expect(sessions.some(item => item.id === forkId)).toBe(false)
     const sourceChanges = await engine.listFileChanges(sourceId)
     expect(sourceChanges.map(pathOf).sort()).toEqual(['created.txt', 'other.txt'])
     expect(sourceChanges.find(item => pathOf(item) === 'created.txt')).toMatchObject({
@@ -1549,7 +1563,7 @@ describe('agentEngine session attachments', () => {
     expect(await readFile(join(groupB, '.sigma', session.id, 'attachments', basename(saved.path)), 'utf8')).toBe('内容')
   })
 
-  it('cleans attachment cache of a default-dir session on rewind', async () => {
+  it('per-turn rewind keeps the session file and its attachment cache', async () => {
     const sessionsDir = await mkdtemp(join(tmpdir(), 'sigma-attach-default-'))
     const engine = await createAgentEngine({
       cwd: sessionsDir,
@@ -1573,9 +1587,12 @@ describe('agentEngine session attachments', () => {
     expect(saved.path).toContain(join(sessionsDir, id, 'attachments'))
     expect(await stat(saved.path).catch(() => null)).not.toBeNull()
 
+    // 按轮撤销:会话与其附件缓存都保留,附件随会话存活、删会话时才清理
     await engine.rewindToTurn(1)
-    expect(await stat(join(sessionsDir, `${id}.json`)).catch(() => null)).toBeNull()
-    expect(await stat(saved.path).catch(() => null)).toBeNull()
+    expect(engine.snapshot().sessionId).toBe(id)
+    expect(engine.snapshot().messageCount).toBe(0)
+    expect(await readFile(join(sessionsDir, `${id}.json`), 'utf8')).toBeTruthy()
+    expect(await stat(saved.path).catch(() => null)).not.toBeNull()
   })
 })
 

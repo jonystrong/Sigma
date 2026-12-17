@@ -467,8 +467,8 @@ function basenameOf(path: string): string {
               <span v-if="!state.busy" class="turn-actions">
                 <button
                   class="ta-icon danger"
-                  title="撤回本次会话(回滚所有文件修改并删除会话)"
-                  aria-label="撤回本次会话"
+                  title="撤销本轮(回滚本轮文件修改并删除本轮消息)"
+                  aria-label="撤销本轮"
                   @click="askRewind(g.turn!)"
                 >
                   <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -631,21 +631,21 @@ function basenameOf(path: string): string {
       </div>
     </div>
 
-    <!-- 会话撤回确认弹窗:危险操作二次确认 -->
+    <!-- 轮次撤销确认弹窗:危险操作二次确认 -->
     <Teleport to="body">
       <div v-if="pendingRewind != null" class="modal-overlay" @click.self="closeDialogs">
         <div class="modal-dialog" role="alertdialog" aria-modal="true" aria-labelledby="rewind-dialog-title">
           <div id="rewind-dialog-title" class="modal-title">
-            确认撤回本次会话？
+            确认撤销第 {{ pendingRewind }} 轮？
           </div>
           <div class="modal-body">
             <p class="modal-warning">
               危险操作，不可恢复。
             </p>
-            <p>将回滚本次会话中对文件所做的全部修改，并删除本次会话及其变更记录；删除后无法恢复。</p>
+            <p>将回滚本轮对文件所做的修改，并从会话中删除本轮消息；会话与其余轮次保留。之后的轮次改过的文件不会被回滚。</p>
             <div v-if="dialogBusy" class="modal-progress" role="status" aria-live="polite">
               <span class="modal-spinner" aria-hidden="true" />
-              <span>正在回滚文件修改并删除会话，请稍候…</span>
+              <span>正在回滚本轮修改并删除该轮消息，请稍候…</span>
             </div>
           </div>
           <div class="modal-actions">
@@ -653,7 +653,7 @@ function basenameOf(path: string): string {
               取消
             </button>
             <button class="modal-danger" :disabled="dialogBusy" @click="confirmRewind">
-              {{ dialogBusy ? '撤回中…' : '确认撤回' }}
+              {{ dialogBusy ? '撤销中…' : '确认撤销' }}
             </button>
           </div>
         </div>

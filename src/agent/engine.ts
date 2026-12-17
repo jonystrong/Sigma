@@ -544,38 +544,103 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     await writeChangeOps(sessionId, ops)
   }
 
+  /** 判断文件在本轮之后是否又有过编辑(是则不能回滚,否则会连坐后续修改) */
+  function touchedAfterTurn(ops: FileChangeOp[], path: string, sinceAt: number, turnToolIds: Set<string>): boolean {
+    return ops.some(op => !turnToolIds.has(op.toolUseId) && op.path === path && op.at >= sinceAt)
+  }
+
   /**
-   * 会话撤回时回滚该会话留下的全部文件修改:
-   * 新建的文件直接删除;修改/删除的文件按记录的 before 写回原始内容。
-   * 变更记录随会话一并清除(排在写入链尾部,避免尚未落盘的记录把文件写回来)。
+   * 回滚单个文件在本轮的全部操作。返回 'reverted' 表示已回滚;
+   * 其余返回值为跳过原因(该文件本轮之后被改过或内容已被外部改动)。
+   * 本轮新建的文件直接删除;修改/删除的文件写回本轮首次编辑前的内容。
    */
-  async function rollbackSessionChanges(sessionId: string): Promise<{ reverted: number, failures: string[] }> {
-    const records = await queueChangeLog(() => loadChangeLog(sessionId))
-    let reverted = 0
+  async function revertTurnPathOps(
+    path: string,
+    sorted: FileChangeOp[],
+    ops: FileChangeOp[],
+    turnToolIds: Set<string>,
+  ): Promise<string> {
+    const first = sorted[0]!
+    const last = sorted.at(-1)!
+    if (touchedAfterTurn(ops, path, last.at, turnToolIds))
+      return `${path}(后续轮次又改过)`
+    const current = await readFile(path, 'utf8').catch(() => null)
+    if (first.status === 'created') {
+      // 本轮新建:文件仍是本轮写入的最终形态(或已不存在)才删,被外部改过则跳过
+      if (current === null || current === last.after) {
+        await rm(path, { force: true })
+        return 'reverted'
+      }
+      return `${path}(内容已被外部修改)`
+    }
+    // 修改/删除:恢复到本轮首次编辑前的内容
+    if (current === last.after || (current === null && last.status === 'deleted')) {
+      await atomicWriteFile(path, first.before)
+      return 'reverted'
+    }
+    return `${path}(内容已被外部修改)`
+  }
+
+  /**
+   * 撤销某轮时回滚该轮留下的文件修改:
+   * 只处理本轮 tool_use 对应的逐次编辑操作,且只回滚"此后没再被改过"的文件,
+   * 后续轮次又动过的文件说明后续工作建立在它之上,跳过回滚,避免把后续修改一并抹掉。
+   * 已回滚文件的操作从逐次记录中移除,聚合记录按剩余操作重建
+   * (排在写入链尾部执行,避免尚未落盘的记录把旧内容写回来)。
+   */
+  async function rollbackTurnChanges(
+    sessionId: string,
+    turnToolIds: Set<string>,
+  ): Promise<{ reverted: number, skipped: string[], failures: string[] }> {
+    const ops = await queueChangeLog(() => loadChangeOps(sessionId))
+    // 本轮操作按文件分组,组内按时间升序;本轮没改过文件则无事可做
+    const byPath = new Map<string, FileChangeOp[]>()
+    for (const op of ops) {
+      if (!turnToolIds.has(op.toolUseId))
+        continue
+      const list = byPath.get(op.path) ?? []
+      list.push(op)
+      byPath.set(op.path, list)
+    }
+    const skipped: string[] = []
     const failures: string[] = []
-    for (const record of records) {
+    const revertedPaths = new Set<string>()
+    for (const [path, pathOps] of byPath) {
+      const sorted = [...pathOps].sort((a, b) => a.at - b.at)
       try {
-        if (record.status === 'created') {
-          await rm(record.path, { force: true })
-        }
-        else {
-          await atomicWriteFile(record.path, record.before)
-        }
-        reverted++
+        const outcome = await revertTurnPathOps(path, sorted, ops, turnToolIds)
+        if (outcome === 'reverted')
+          revertedPaths.add(path)
+        else
+          skipped.push(outcome)
       }
       catch (err) {
-        failures.push(`${record.path}: ${err instanceof Error
+        failures.push(`${path}: ${err instanceof Error
           ? err.message
           : String(err)}`)
       }
     }
-    await queueChangeLog(async () => {
-      changeLogs.delete(sessionId)
-      changeOps.delete(sessionId)
-      await rm(changeLogFileOf(sessionId), { force: true }).catch(() => {})
-      await rm(changeOpsFileOf(sessionId), { force: true }).catch(() => {})
-    })
-    return { reverted, failures }
+    if (revertedPaths.size > 0) {
+      await queueChangeLog(async () => {
+        const remaining = ops.filter(op => !(turnToolIds.has(op.toolUseId) && revertedPaths.has(op.path)))
+        const records: FileChangeRecord[] = []
+        for (const op of [...remaining].sort((a, b) => a.at - b.at)) {
+          mergeFileChange(records, sessionId, op.toolUseId, {
+            path: op.path,
+            before: op.before,
+            after: op.after,
+            status: op.status,
+          }, op.at)
+        }
+        if (records.length > MAX_FILE_CHANGES_PER_SESSION)
+          records.length = MAX_FILE_CHANGES_PER_SESSION
+        changeLogs.set(sessionId, records)
+        await writeChangeLog(sessionId, records)
+        changeOps.set(sessionId, remaining)
+        await writeChangeOps(sessionId, remaining)
+      })
+    }
+    return { reverted: revertedPaths.size, skipped, failures }
   }
 
   const getActiveProfile = (): ModelProfile | undefined => activeProfileOf(config)
@@ -1638,31 +1703,34 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     async rewindToTurn(index) {
       const runner = runnerOf()
       ensureIdle(runner)
-      // 校验轮次存在,避免陈旧 UI 触发误撤回;撤回语义是整个会话
-      findTurn(computeTurns(runner.session.messages), index)
+      // 校验轮次存在,避免陈旧 UI 触发误撤销;撤销语义是单轮:只回滚该轮并删除该轮消息
+      const turn = findTurn(computeTurns(runner.session.messages), index)
       const id = runner.id
-      const { reverted, failures } = await rollbackSessionChanges(id)
-      // 删除本次会话:会话文件、内存 runner 与变更记录一并移除,活动会话重置为未落盘的新会话
-      runners.delete(id)
-      runner.permissioner.cancelAll()
-      runner.chooser.cancelAll()
-      await removeSessionById(id, sessionsDir, groupDirs())
-      await removeSessionAttachments(id)
-      const freshRunner = await makeRunner(createSession(currentCwd))
-      runners.set(freshRunner.id, freshRunner)
-      activeId = freshRunner.id
-      emitSessionChanged(freshRunner)
-      emitFocusChanged()
+      const messages = runner.session.messages
+      const turnToolIds = collectToolUseIds(messages.slice(turn.startIndex, turn.endIndex + 1))
+      const { reverted, skipped, failures } = await rollbackTurnChanges(id, turnToolIds)
+      // 只删除本轮的消息,会话与其余轮次保留;用量账本按剩余消息重建
+      messages.splice(turn.startIndex, turn.endIndex - turn.startIndex + 1)
+      rebuildTracker(runner)
+      await persistRunner(runner)
+      emitSessionChanged(runner)
       emitRunningSessions()
-      if (failures.length > 0) {
+      const caveat = skipped.length > 0
+        ? `这些文件因后续轮次又改过而未回滚: ${skipped.join('; ')}`
+        : ''
+      const failureNote = failures.length > 0
+        ? `这些文件回滚失败: ${failures.join('; ')}`
+        : ''
+      const detail = [caveat, failureNote].filter(Boolean).join('; ')
+      if (detail) {
         emit({
           type: 'notice',
-          text: `已删除会话 ${id.slice(0, 8)},但以下文件回滚失败: ${failures.join('; ')}`,
+          text: `已撤销第 ${index} 轮:回滚 ${reverted} 个文件的修改并删除该轮消息,但有例外: ${detail}`,
           level: 'warn',
         })
       }
       else {
-        emit({ type: 'notice', text: `已撤回会话 ${id.slice(0, 8)}:回滚 ${reverted} 个文件的修改并删除会话`, level: 'info' })
+        emit({ type: 'notice', text: `已撤销第 ${index} 轮:回滚 ${reverted} 个文件的修改并删除该轮消息`, level: 'info' })
       }
     },
     async forkFromTurn(index) {
