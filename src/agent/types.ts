@@ -92,6 +92,8 @@ export type EngineEvent
     | { type: 'session-changed', sessionId: string, title?: string, messageCount: number, contextTokens: number }
     /** 回合流水线快照(阶段 + 步骤状态 + 证据):UI 步骤时间线的唯一数据源 */
     | { type: 'pipeline', sessionId: string, plan: import('../pipeline/types').TurnPlan }
+    /** 诉求比对结论:缺什么/偏差什么/未验证什么;escalated 时必须由用户拍板 */
+    | { type: 'turn-verdict', sessionId: string, verdict: import('../pipeline/types').TurnVerdict }
     /** 当前查看的会话发生切换(渲染层据此切换显示视图,不影响后台会话运行) */
     | { type: 'focus-changed', sessionId: string }
     /** 并行会话的 busy 状态汇总发生变化(侧栏运行标记/并发上限提示用) */

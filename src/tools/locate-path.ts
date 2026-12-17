@@ -28,10 +28,18 @@ export const locatePathTool = defineTool({
         ? { memoryHits: input.memoryHits }
         : {}),
     })
+    // 命中且计划里有等这个输入的挂起步骤:顺手把它接回队列,不用模型自己记着
+    const hitScore = result.candidates.find(item => item.path === result.path)?.score ?? 1
+    const resolvedStepId = result.found && result.path
+      ? ctx.plan?.resolveSuspended?.(input.target, { path: result.path, score: hitScore }) ?? null
+      : null
     return {
       output: JSON.stringify({
         ...result,
         summary: describeLocate(result),
+        ...(resolvedStepId
+          ? { resolvedStepId }
+          : {}),
       }),
       meta: { level: result.level, found: result.found },
     }

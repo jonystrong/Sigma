@@ -28,6 +28,7 @@ import { askUserTool } from '../tools/ask-user'
 import { bashTool } from '../tools/bash'
 import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
+import { findCapabilityTool } from '../tools/find-capability'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
 import { locatePathTool } from '../tools/locate-path'
@@ -272,8 +273,12 @@ async function main(): Promise<void> {
   registry.register(createToolSearchTool(registry))
   registry.register(createMemorySearchTool(memory))
   registry.register(createMemoryReadTool(memory))
-  // 四级定位在终端同样可用;计划写入依赖回合流水线,终端版暂不注册
+  // 四级定位与能力探测在终端同样可用;计划/校验依赖回合流水线,终端版暂不注册
   registry.register(locatePathTool)
+  registry.register(findCapabilityTool)
+  context.capabilities = {
+    toolNames: registry.names(),
+  }
   deps.system = await buildSystemPrompt({
     cwd: context.cwd,
     toolNames: registry.names(),

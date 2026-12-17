@@ -34,12 +34,22 @@ describe('turnController', () => {
   it('plan_write 覆盖计划,已完成的同名步骤保留状态', () => {
     const { controller } = makeController()
     controller.begin('做三件事')
+    const title = controller.read()?.steps[0]?.title ?? ''
+    controller.recordVerification({
+      stepId: 's1',
+      ok: true,
+      attempts: 1,
+      syntax: [],
+      doneWhen: [],
+      notes: [],
+      escalated: false,
+    })
     const first = controller.update('s1', { status: 'done' })
     expect(first.steps[0]?.status).toBe('done')
 
     const rewritten = controller.write([
       {
-        title: first.steps[0]?.title ?? '',
+        title,
         doneWhen: ['ok'],
       },
       {
@@ -51,6 +61,38 @@ describe('turnController', () => {
     expect(rewritten.steps).toHaveLength(2)
     expect(rewritten.steps[0]?.status).toBe('done')
     expect(rewritten.steps[1]?.status).toBe('pending')
+  })
+
+  it('没校验就标 done 会被拒绝(假完成进不来)', () => {
+    const { controller } = makeController()
+    controller.begin('做三件事')
+    expect(() => controller.update('s1', { status: 'done' })).toThrow(/verify_step/)
+  })
+
+  it('挂起项被后续命中时接回队列并记下路径', () => {
+    const { controller } = makeController()
+    controller.begin('改 memory store')
+    const plan = controller.write([
+      {
+        title: '改 memory store',
+        doneWhen: ['测试通过'],
+        inputs: ['memory store'],
+      },
+      {
+        title: '跑测试',
+        doneWhen: ['绿'],
+      },
+    ])
+    const suspended = plan.steps[0]
+    if (!suspended)
+      throw new Error('缺少步骤')
+    controller.update(suspended.id, { status: 'suspended' })
+    const resolved = controller.resolveSuspended('memory store', { path: '/repo/src/memory/store.ts', score: 0.92 })
+    expect(resolved).toBe(suspended.id)
+    const after = controller.read()?.steps.find(item => item.id === suspended.id)
+    expect(after?.suspended).toBeUndefined()
+    expect(after?.reused).toBe('/repo/src/memory/store.ts')
+    expect(after?.evidence[0]).toContain('memory/store.ts')
   })
 
   it('计划最多 12 步,超出直接截断', () => {

@@ -116,6 +116,14 @@ export interface PlanBridge {
   read: () => TurnPlan | null
   write: (steps: PlanStepInput[]) => TurnPlan
   update: (stepId: string, patch: StepPatch) => TurnPlan
+  /** 挂起项在后续步骤被命中:接回队列并记证据;返回被接回的步骤 id */
+  resolveSuspended?: (target: string, hit: { path: string, score: number }) => string | null
+  /** 这步已经校验过几次(第三次还不过就升级) */
+  attemptsOf?: (stepId: string) => number
+  /** 写回一步的校验结论 */
+  recordVerification?: (verification: StepVerification) => TurnPlan
+  /** 写回整轮的诉求比对结论 */
+  recordVerdict?: (verdict: TurnVerdict) => void
 }
 
 export interface PlanStepInput {
@@ -130,4 +138,52 @@ export interface StepPatch {
   status?: StepStatus
   evidence?: string[]
   reused?: string
+}
+
+export interface SyntaxFinding {
+  path: string
+  status: 'ok' | 'error' | 'unavailable'
+  detail?: string
+}
+
+export interface DoneWhenClaim {
+  condition: string
+  satisfied: boolean
+  evidence?: string
+}
+
+export interface VerifiedCondition {
+  condition: string
+  satisfied: boolean
+  evidence?: string
+}
+
+/** verify-step 产物:语法一层、doneWhen 一层,两层都过才算这步做完 */
+export interface StepVerification {
+  stepId: string
+  ok: boolean
+  attempts: number
+  syntax: SyntaxFinding[]
+  doneWhen: VerifiedCondition[]
+  notes: string[]
+  /** 修了两轮还不过:不许自己再试,交用户判断 */
+  escalated: boolean
+}
+
+export type TurnClaimStatus = 'done' | 'missing' | 'deviation' | 'unverified'
+
+export interface TurnClaim {
+  acceptance: string
+  status: TurnClaimStatus
+  evidence?: string
+}
+
+/** verify-turn 产物:用户原始诉求逐条对回来,有缺项就必须升级 */
+export interface TurnVerdict {
+  done: string[]
+  missing: string[]
+  deviations: string[]
+  unverified: string[]
+  escalated: boolean
+  summary: string
 }

@@ -145,3 +145,14 @@ G3 落地,`iteration` 先 `git merge main`(fast-forward 到 `7110406`,带入 `as
 - **C4 闭合**:`abort(sessionId?, mode)` 三态(pause/cancel/discard);pause 写 `~/.sigma/checkpoints/<sid>.json`(含 `plan` 快照,原子写)、步骤置 `waiting-user`、不推进阶段、不压缩;`resumeFromCheckpoint()` 走 `checkResume`(`messagesLength` 前缀 + `planHash`)后复用同一个 `continueTurn` 续跑,`done` 步骤不重跑;trace 落 `~/.sigma/traces/<sid>.jsonl`。桌面端 `StepTimeline.vue` 展示阶段/步骤/状态,`waiting-user` 时给"继续执行 / 放弃断点"两个按钮。**限定**:终端版(`src/cli/main.tsx`)仍是无流水线路径,Ctrl+C 只 `abort()`,不支持续跑。
 - **仍未做(G4)**:`verify-step`(语法 + `doneWhen` 两层)、`verify-turn`(`TurnVerdict` 与原始 message 的 acceptance 逐条比对)、`escalate` 收口(目前"仍有幻觉交用户"只靠提示词 + `ask_user`,没有强制出口)。
 - 测试:新增 `pipeline/{brief,locate,checkpoint,controller}.test.ts`(26 例)+ `loop.test.ts` 暂停与续跑 2 例;全量 289 例中 287 通过,2 例为本机缺 bash 的既有环境性失败,无新增失败。`typecheck` / `typecheck:desktop` / `lint` / `knip` 全绿。
+
+## 实施进展(v6,2026-12-17,`iteration` 分支)
+
+G4 落地:四条约束里剩下的"编辑前找可复用 / 编辑后校验 / 收尾比对 message / 兜底交用户"都从提示词变成了代码门。skill 升至 v6。
+
+- **C1 补强(假完成门)**:`plan_write` 不能再把未校验的步骤标 `done`(直接抛错);校验类工具(`verify_step`/`verify_turn`/`find_capability`)一律 `readonly` + `reversible`,不触发权限弹窗,真正改文件的动作仍走 G1 的边界门。
+- **C3 闭合**:新增 `src/pipeline/verify.ts`(语法 + `doneWhen` 两层、`TurnVerdict`)、`src/pipeline/capability.ts`(skill/工具/MCP 探针 + 中文 bigram 打分),`controller.resolveSuspended` 让挂起的输入在后续 `locate_path` 命中时自动接回。新增三工具:`verify_step`、`verify_turn`、`find_capability`。**仍未做**:能力探测结果不会自动写进步骤 `reused`(要模型自己写);CLI 不注册校验工具(依赖计划桥)。
+- **C4 补 UI**:`turn-verdict` 事件进渲染层,`StepTimeline` 底部出结论条(缺 / 偏差 / 未验证逐条列出,`escalated` 标"需要你确认")。
+- **反幻觉阶梯收口**:一级 `memory_search`/`memory_read`(G2)→ 二级 `find_capability` 复用 → 三级 `verify_step`/`verify_turn` 强制给证据 → 四级 `escalated` 交用户拍板。`escalate` 尚未做成独立事件,暂由 `verdict.escalated` 承载。
+- 测试:新增 `verify.test.ts`(10 例)、`capability.test.ts`(5 例),`controller.test.ts` 补"未校验不许标 done"与"挂起接回"2 例;全量 306 例中 304 通过,2 例为本机缺 bash 的既有环境性失败。`typecheck` / `typecheck:desktop` / `lint` / `knip` 全绿。
+- 落点表见 skill §14。

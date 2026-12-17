@@ -1,4 +1,4 @@
-import type { InterruptMode } from '../../../src/pipeline/types'
+import type { InterruptMode, TurnVerdict } from '../../../src/pipeline/types'
 import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary, TurnPlan } from './sigma'
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
@@ -67,6 +67,8 @@ export interface SigmaState {
   grant: { requestId: string, detail: GrantRequestDetail } | null
   /** 当前回合的流水线快照(阶段 + 步骤状态):步骤时间线的数据源 */
   pipeline: TurnPlan | null
+  /** 原始诉求逐条比对结论:escalated 时提醒用户拍板 */
+  verdict: TurnVerdict | null
   notices: Notice[]
   setupNeeded: boolean
   sidebarVisible: boolean
@@ -131,6 +133,8 @@ interface SessionView {
   pendingTurn: number | null
   /** 该会话最近的流水线快照:后台会话也留着,切回时直接可见 */
   pipeline: TurnPlan | null
+  /** 该会话最近的诉求比对结论 */
+  verdict: TurnVerdict | null
 }
 
 export const state = reactive<SigmaState>({
@@ -144,6 +148,7 @@ export const state = reactive<SigmaState>({
   choice: null,
   grant: null,
   pipeline: null,
+  verdict: null,
   notices: [],
   setupNeeded: false,
   sidebarVisible: true,
@@ -246,6 +251,7 @@ function blankView(): SessionView {
     totals: { inputTokens: 0, outputTokens: 0 },
     pendingTurn: null,
     pipeline: null,
+    verdict: null,
   }
 }
 
@@ -1010,6 +1016,7 @@ function focusView(sessionId: string): void {
   ]
   // 步骤时间线同样按会话切:后台会话的计划不该显示在当前对话上
   state.pipeline = sessionViews.get(sessionId)?.pipeline ?? null
+  state.verdict = sessionViews.get(sessionId)?.verdict ?? null
   // 变更记录按会话取:命中缓存零开销,未命中从引擎装载
   void restoreFileChanges(sessionId)
   disarmRemoveSession()
@@ -1036,18 +1043,19 @@ function handleFileChange(event: Extract<EngineEvent, { type: 'file-change' }>):
     state.fileChanges = [...list]
 }
 
-function handleEvent(event: EngineEvent): void {
+/** 与具体消息流无关的全局事件:通知、会话列表元数据、会话切换 */
+function applyGlobalEvent(event: EngineEvent): boolean {
   switch (event.type) {
     case 'notice':
       // 全局通知进当前显示的会话日志
       pushNotice(event.level, event.text)
-      break
+      return true
     case 'running-sessions':
       state.runningSessionIds = event.sessionIds
-      break
+      return true
     case 'focus-changed':
       focusView(event.sessionId)
-      break
+      return true
     case 'session-changed': {
       // 元数据更新(标题/消息数/token)。首条消息生成标题也走这里,
       // 可能属于后台会话,不能据此切换当前视图;切换由 focus-changed 负责。
@@ -1059,8 +1067,17 @@ function handleEvent(event: EngineEvent): void {
         state.snapshot.contextTokens = event.contextTokens
       }
       void refreshSessions()
-      break
+      return true
     }
+    default:
+      return false
+  }
+}
+
+function handleEvent(event: EngineEvent): void {
+  if (applyGlobalEvent(event))
+    return
+  switch (event.type) {
     case 'user-message': {
       const view = viewOf(event.sessionId)
       view.pendingTurn = view.turns.length + 1
@@ -1122,6 +1139,14 @@ function handleEvent(event: EngineEvent): void {
       view.pipeline = event.plan
       if (event.sessionId === currentSessionId())
         state.pipeline = event.plan
+      break
+    }
+    case 'turn-verdict': {
+      // 诉求比对结论:缺项/偏差/未验证要在界面上留着,不能被下一轮回合冲掉
+      const view = viewOf(event.sessionId)
+      view.verdict = event.verdict
+      if (event.sessionId === currentSessionId())
+        state.verdict = event.verdict
       break
     }
   }

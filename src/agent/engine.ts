@@ -54,6 +54,7 @@ import { askUserTool } from '../tools/ask-user'
 import { bashTool } from '../tools/bash'
 import { echoTool } from '../tools/echo'
 import { editFileTool } from '../tools/edit-file'
+import { findCapabilityTool } from '../tools/find-capability'
 import { globTool } from '../tools/glob'
 import { grepTool } from '../tools/grep'
 import { locatePathTool } from '../tools/locate-path'
@@ -65,6 +66,8 @@ import { readFileTool } from '../tools/read-file'
 import { ToolRegistry } from '../tools/registry'
 import { todoListTool, todoWriteTool } from '../tools/todo'
 import { createToolSearchTool } from '../tools/tool-search'
+import { verifyStepTool } from '../tools/verify-step'
+import { verifyTurnTool } from '../tools/verify-turn'
 import { webFetchTool } from '../tools/web-fetch'
 import { webSearchTool } from '../tools/web-search'
 import { writeFileTool } from '../tools/write-file'
@@ -761,14 +764,20 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
   /** 断点层:每会话一个文件的原子写,续跑前用它做两道校验 */
   const checkpoints = new FileCheckpointStore(checkpointDir)
-  /** 流水线工具:计划写入与四级定位。都是只读语义,不弹权限 */
+  /** 流水线工具:计划、四级定位、能力探测、两层校验。都是只读语义,不弹权限 */
   registry.register(planWriteTool)
   registry.register(locatePathTool)
+  registry.register(findCapabilityTool)
+  registry.register(verifyStepTool)
+  registry.register(verifyTurnTool)
 
   const systemPrompt = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
     cwd: currentCwd,
     toolNames: registry.names(),
   })}`
+
+  /** 已连上的 MCP 服务名:能力探测据此建议"用 MCP 而不是自己写" */
+  const connectedMcp: string[] = []
 
   async function connectConfiguredMcp(): Promise<void> {
     const file = join(homedir(), '.sigma', 'mcp.json')
@@ -788,6 +797,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     for (const [name, mcpConfig] of Object.entries(servers)) {
       try {
         const result = await connectMcpServer(name, mcpConfig, registry, { deferred: true })
+        connectedMcp.push(name)
         emit({ type: 'notice', text: `MCP ${name}: ${result.tools.length} 个工具(延迟载入)`, level: 'info' })
       }
       catch (error) {
@@ -822,8 +832,16 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       onPlan: (plan) => {
         emit({ type: 'pipeline', sessionId: session.id, plan })
       },
+      onVerdict: (verdict) => {
+        emit({ type: 'turn-verdict', sessionId: session.id, verdict })
+      },
     })
     context.plan = pipeline
+    // 能力探测的输入快照:工具名与 MCP 名在注册期就固定,skill 目录留空走默认搜索路径
+    context.capabilities = {
+      toolNames: registry.names(),
+      mcpNames: connectedMcp.slice(),
+    }
     const permissioner = new EnginePermissionPrompter(emit, session.id)
     const chooser = new EngineChoicePrompter(emit, session.id)
     const deps: TurnDeps = {

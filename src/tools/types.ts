@@ -3,6 +3,13 @@ import type { Sensitivity } from '../governance/types'
 import type { PermissionMode } from '../permissions/types'
 import type { PlanBridge } from '../pipeline/types'
 
+/** 能力探测的输入快照:由宿主在注册时填,工具自己不去翻注册表 */
+export interface CapabilityContext {
+  toolNames: string[]
+  mcpNames?: string[]
+  skillDirs?: string[]
+}
+
 export interface ToolContext {
   cwd: string
   signal?: AbortSignal
@@ -12,6 +19,8 @@ export interface ToolContext {
    * 工具拿不到 controller,也就改不了断点与 trace。
    */
   plan?: PlanBridge
+  /** 本地已有什么(skill/工具/MCP):find_capability 据此判断该复用还是自建 */
+  capabilities?: CapabilityContext
 }
 
 export interface ToolResult {

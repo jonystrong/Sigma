@@ -7,10 +7,22 @@ import { abortSession, resumeSessionTurn, state } from '../store'
 const expanded = ref(false)
 
 const plan = computed(() => state.pipeline)
+const verdict = computed(() => state.verdict)
 const steps = computed(() => plan.value?.steps ?? [])
 const doneCount = computed(() => steps.value.filter(step => step.status === 'done').length)
 /** 有步骤停在"等用户"才算挂了断点,这时候才给续跑按钮 */
 const paused = computed(() => steps.value.some(step => step.status === 'waiting-user'))
+/** 诉求比对有缺项/偏差/未验证:必须让用户看见,不能只写进 trace */
+const gaps = computed(() => {
+  const result = verdict.value
+  if (!result)
+    return []
+  return [
+    ...result.missing.map(item => `缺:${item}`),
+    ...result.deviations.map(item => `偏差:${item}`),
+    ...result.unverified.map(item => `未验证:${item}`),
+  ]
+})
 
 const statusOf = (status: keyof typeof STEP_STATUS_LABEL): string => STEP_STATUS_LABEL[status]
 
@@ -62,6 +74,18 @@ function discard(): void {
       <button class="primary" @click="resume">
         继续执行
       </button>
+    </div>
+
+    <div v-if="verdict" class="verdict" :class="verdict.escalated ? 'warn' : 'ok'">
+      <div class="verdict-head">
+        {{ verdict.summary }}
+        <span v-if="verdict.escalated" class="verdict-tag">需要你确认</span>
+      </div>
+      <ul v-if="gaps.length > 0" class="verdict-list">
+        <li v-for="item in gaps" :key="item">
+          {{ item }}
+        </li>
+      </ul>
     </div>
   </div>
 </template>
@@ -172,5 +196,31 @@ function discard(): void {
 .steps-actions .primary {
   border-color: #4a7dff;
   background: rgba(74, 125, 255, 0.18);
+}
+.verdict {
+  padding: 6px 10px 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+}
+.verdict.ok {
+  color: #64d08a;
+}
+.verdict.warn {
+  color: #ffb454;
+}
+.verdict-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.verdict-tag {
+  padding: 0 6px;
+  border-radius: 4px;
+  background: rgba(255, 180, 84, 0.16);
+}
+.verdict-list {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  opacity: 0.85;
 }
 </style>

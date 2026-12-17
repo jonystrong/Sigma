@@ -1,9 +1,9 @@
 ---
 name: build-personal-agent
-description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / Electron 桌面)的架构宪法。触发场景:创建自己的 agent、新增/修改工具、调整 agent loop、权限与受控边界、上下文压缩与长期记忆、任务执行流水线、断点续跑与链路追踪、并发会话、文件变更追踪与右侧工具面、子代理、hooks、MCP 接入、系统提示词组装,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑顺序与避坑清单;v2 起把「受控边界 / 记忆不灭 / 流水线固定 / 断点可续」四条治理约束写成硬契约,v3 增补宿主面(并发会话、变更追踪、工具面与宿主能力边界),v4 落地 G1/G2,v5 落地 G3(七阶段流水线、四级定位、断点续跑、trace),每条附机器可判的验收标准。
+description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / Electron 桌面)的架构宪法。触发场景:创建自己的 agent、新增/修改工具、调整 agent loop、权限与受控边界、上下文压缩与长期记忆、任务执行流水线、断点续跑与链路追踪、并发会话、文件变更追踪与右侧工具面、子代理、hooks、MCP 接入、系统提示词组装,或咨询 agent 架构取舍。内置技术选型、目录蓝图、核心接口契约、里程碑顺序与避坑清单;v2 起把「受控边界 / 记忆不灭 / 流水线固定 / 断点可续」四条治理约束写成硬契约,v3 增补宿主面(并发会话、变更追踪、工具面与宿主能力边界),v4 落地 G1/G2,v5 落地 G3(七阶段流水线、四级定位、断点续跑、trace),v6 落地 G4(两层校验、诉求比对与升级、能力探测、挂起接回),每条附机器可判的验收标准。
 ---
 
-# build-personal-agent:个人 Agent 工具开发指南(v5)
+# build-personal-agent:个人 Agent 工具开发指南(v6)
 
 你的任务:协助用户用 TypeScript 开发一款**自己使用的 agent 工具**。本 skill 是这套工具的架构宪法——所有实现决策优先遵循这里的契约;用户明确提出不同选择时,以用户为准并记入文末「已确定的用户决策」。
 
@@ -18,11 +18,12 @@ description: 用 TypeScript 开发或扩展用户 personal agent(终端 REPL / E
 | v3(§4、§5.16-18、§6.10-§6.11、§7、§8 M7、§9.21-28) | 宿主面:并发会话、文件变更追踪、右侧工具面与宿主能力边界 | 已落地(M7) |
 | v4(§0、§8 G1-G2、§9.29-32、§12、§14) | 治理层第一批落地记录:G1 边界门禁、G2 记忆归档(含实现落点与偏离说明) | 已落地(G1/G2) |
 | v5(§6.8-§6.9 细化、§7 checkpoint.plan、§8 G3、§9.33-38、§12、§13、§14) | 治理层第二批落地记录:七阶段流水线状态机、四级定位、plan_write/locate_path、pause/resume/discard 三态、FileCheckpointStore/FileTraceSink、StepTimeline | 已落地(G3) |
+| v6(§8 G4、§9.39-44、§10、§12、§13、§14) | 治理层第三批落地记录:verify_step 两层校验、verify_turn 诉求逐条比对、TurnVerdict 升级、find_capability 能力探测、resolveSuspended 挂起接回、"没校验不许标 done"的门 | 已落地(G4) |
 
 **冲突裁决顺序**:用户当前明确指令 > §2 四条红线 > 本文其余契约 > 现有代码习惯。
 红线不允许"这次是特殊情况"绕过;确实要改红线,先改本文并记入决策记录,再改代码。
 
-实施顺序:G1 → G2 → G3 已完成(见 §14 落点表);下一步 G4(verify-step/verify-turn 校验 + 反幻觉阶梯收口 + capability 探测 + `resolveSuspended`)。
+实施顺序:G1 → G2 → G3 → G4 已完成(见 §14 落点表);治理层四条红线全部有了代码落点与验收测试。后续增量(终端版续跑入口、`escalate` 独立事件、能力证据自动写入步骤)按需做,不再拆里程碑。
 **不要并行铺开**,治理层每一步都要能被测试证明。
 
 ---
@@ -660,7 +661,7 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 | **G1 边界门禁(v4,已完成)** | `sensitivity` 分级 + `Gate` + `Handoff` + `AutoModeGrant` + `AuditSink`;**实际顺序先 G1 后 G2**:门是一切动作的前置条件,记忆归档属于"压缩时"才发生的路径,先立门再改压缩能把风险面收窄 | ① `/permissions allow` 不再直接生效,只发 grant-request ② `rm -rf`/`git push --force` 类命令产出 handoff 且 `execute` 未被调用 ③ 同回合重发被拒命令不再弹窗(per-turn 拒绝记忆) ④ `~/.sigma/audit/YYYY-MM.jsonl` 有对应记录 |
 | **G2 记忆归档(v4,已完成)** | archive-first 压缩 + `memory/` 目录 + `index.json`/`INDEX.md` + `memory_search`/`memory_read` + 系统提示词反幻觉三条;**没有 MemoryStore 就不压缩**(fail-honest,不销毁原文) | ① 触发压缩后 `NNNN-full.json` 存在且能还原原文 ② 续接消息首行带 `归档指针 <sessionId>#NNNN` ③ 归档抛错 → 本轮不压缩,`messages` 长度不变 ④ `memory_search` 能定位到指针,`memory_read` 能读回原文 ⑤ 索引损坏按空处理不抛错 |
 | **G3 流水线 + 断点(v5,已完成)** | 七阶段状态机(`TurnController`)+ `TurnPlan`/`StepSeed` + locate 4 级 + `plan_write`/`locate_path` + `FileCheckpointStore`/`FileTraceSink` + `abort(mode)`/`resumeFromCheckpoint` + 桌面 `StepTimeline`。capability 探测与 `resolveSuspended` 留到 G4 | ① 暂停后 checkpoint 落盘、`resumeFromCheckpoint` 续跑,已完成步骤不重跑(单测 `暂停与断点续跑` 2 例 + `controller.test.ts` 6 例)② locate 四级各自命中/未命中(`locate.test.ts` 7 例,含全等短路与目录打分)③ 每阶段/步骤/工具都有 trace 事件(`trace.ts` + `checkpoint.test.ts` 9 例)④ `plan_write` 无回合上下文时 fail-honest 报错而非静默成功 |
-| **G4 校验 + 反幻觉** | verify-step/verify-turn + 反幻觉阶梯 + capability 探测 + `resolveSuspended` + UI 步骤时间线补状态色 | ① 语法错误能被 verify-step 拦住 ② verify-turn 产出 `unverified` 且回答不再宣称完成 ③ 构造"已被压掉的事实",模型先 memory_search 再答 ④ 查完仍不确定时发 escalate 而非编造 |
+| **G4 校验 + 反幻觉(v6,已完成)** | `verify_step`(语法 + `doneWhen` 两层,`MAX_VERIFY_ATTEMPTS=2` 后 `escalated`)、`verify_turn`(`TurnVerdict {done,missing,deviations,unverified}`,未覆盖的诉求一律 `unverified`)、`find_capability`(skill/工具/MCP 打分复用)、`resolveSuspended`(挂起项被后续命中接回)、`turn-verdict` 事件 + `StepTimeline` 结论条;**`plan_write status=done` 无校验记录直接拒绝** | ① 注入语法错误 → `verify_step` 判 `ok:false` ② doneWhen 无核验结论 → 不过;第三次仍不过 → `escalated:true` ③ `verify_turn` 故意漏一条 acceptance → 出现在 `unverified` 且 `escalated:true` ④ 未 verify 就标 done 抛错 ⑤ `find_capability` 命中已注册工具/本地 skill,无命中时明说"没有可复用的" ⑥ 挂起步骤被 `locate_path` 命中后 `reused` 记路径、`suspended` 清空 |
 
 每个里程碑收尾:更新本 skill 文末「已确定的用户决策」+ 跑 `typecheck && lint && test` + 一个真实场景 smoke。
 
@@ -706,6 +707,12 @@ archive: <sessionId>#0001 · messages[0..118] · sha256:9f3a1c2e
 36. **`pipeline` 事件早于 `user-message` = 顺序断言全崩**:回合开始先 emit `user-message` 再把 controller `begin()`;否则所有"第一条事件是用户消息"的既有测试与 UI 折叠逻辑都会错位。
 37. **相似度用整句硬比 = 好目录被多余词拉低**:`memory store` 对 `memory-store` 的整句分不及阈值,但每个 token 分别比都能上 0.9;打分取"整句 + 每个 token"的最大值。另:全等必须短路返回 1,不要指望余弦/编辑距离自己给出 1。
 38. **定位工具拿不到结构化理由 = 模型继续猜路径**:`locate_path` 必须回 `level`/`found`/`candidates` 之外的一句人话 `summary`;只回 `found:false` 时模型会自己编一个"大概是这里"。
+39. **语法检查器硬装懂 = 校验变成走过场**:`node --check` 只懂 JS、`bash -n` 只懂 shell,TS/Vue 需要项目自身编译器。没有检查器就回 `unavailable` 并提示跑项目命令,不许当成"通过";假通过比不检查更危险。
+40. **doneWhen 不逐条对 = 语法绿了就当需求做完**:`tsc` 过只证明能编译。`verify_setp` 必须逐条要 claims,条件没有结论一律 `satisfied:false`。
+41. **允许模型直接标 done = verify 白做**:门要装在 `controller.update` 里(`status==='done'` 且 `attempts===0` 就抛错),只写在提示词里等于没装。
+42. **升级阈值不落常量 = 无限重试**:`attempts > 2` 才 `escalated`,而且升级后状态必须变 `failed` 并交给用户;否则模型会一直在同一处打转,把回合预算烧光。
+43. **能力探测只给工具名 = 中文需求永远命不中**:`优化简历` 与 `简历优化 职业发展` 的 token 交集是 0、编辑距离也低,要靠二字组(bigram)覆盖;否则探测永远返回空,模型照旧自己写一遍。
+44. **挂起判定只看结构化字段 = 模型绕开**:模型走 `plan_write` 只会改 `status`,不会填 `suspended` 结构;`resolveSuspended` 必须同时认 `status==='suspended'`。
 
 ---
 
@@ -728,6 +735,9 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 - **边界门测试(v4)**:`judgeGate` 表格驱动(5 模式 × required × sensitivity)+ handoff 断言"`execute` 未被调用"+ grant 过期/作用域不匹配 + per-turn 拒绝记忆 + `classifyCommand` 的 `sudo rm -rf ~`、`git push --force`、`curl|sh`、`rm -rf node_modules`(必须是 sensitive 不是 irreversible)。
 - **流水线测试(v5)**:`brief.test.ts`(摘要→步骤,`doneWhen` 必填)、`locate.test.ts`(1-4 级各一组,用临时目录造相似命名目录与全等文件名)、`controller.test.ts`(阶段推进、步骤状态流转、暂停置 `waiting-user`、`plan_write` 合并同名步骤)、`checkpoint.test.ts`(原子写、`planHash`、`checkResume` 的 rerun/continue 分支、trace 事件顺序)、`loop.test.ts` 的"暂停与断点续跑"两例(暂停后不丢消息、续跑不重跑已完成迭代)。
 - **断点续跑测试(v5)**:断言"暂停时不 autoCompact"与"restore 后 `waiting-user` 回到 `running`"两条语义,这两条是最容易被后续重构悄悄改掉的。
+- **校验层测试(v6)**:`verify.test.ts` 用临时目录造好/坏 JSON 断言内置检查器("坏 JSON = error、`.ts` = unavailable 不假装通过");`verifyStep` 表格驱动(语法错 / 无结论 / 无证据 / 第三次升级);`verifyTurn` 断言 missing 与 deviations 分类、未完成步骤与缺证据步骤都进 `unverified`。
+- **能力探测测试(v6)**:临时目录造两个同名 skill 只留一个、目录不存在返回空表、中文需求("优化简历")能命中文描述、无命中时 `describeCapabilities` 明说"没有可复用"。
+- **假完成门测试(v6)**:未 `recordVerification` 就 `update({status:'done'})` 必须抛错;挂起步骤被 `resolveSuspended` 接回后 `suspended` 清空、`reused` 记路径。
 - **记忆层测试(v4)**:archive 落盘与索引、`read` 区间、`search` 命中与片段、`saveSummary` 回填 `summaryPath`、索引损坏返回空数组、同会话序号递增。
 - **smoke**:`--fake-model` 跑完整 turn 输出 golden 文件做回归快照;再加一条"kill 后 resume"的端到端脚本。
 
@@ -746,6 +756,13 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 ## 已确定的用户决策
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
+
+- 2026-12-17 | G4 落地(v6):`src/pipeline/{verify,capability}.ts`、`verify_step`/`verify_turn`/`find_capability` 三工具、`controller.resolveSuspended`/`recordVerification`/`recordVerdict`、`turn-verdict` 事件 + `StepTimeline` 结论条、`ToolContext.capabilities` 能力快照、`PlanBridge` 补四个可选方法 | 用户要求"继续 G4";约束 3 的"编辑前找可复用 + 编辑后校验 + 收尾比对 message"三段此前只有提示词,现在各有机器门
+- 2026-12-17 | `plan_write status=done` 在无 `verify_step` 记录时**直接抛错**,而不是只提示 | 假完成的唯一可靠拦法是代码门;提示词约束会被"这次很简单"绕过
+- 2026-12-17 | 语法层只做 JSON/JS/shell,TS/Vue 返回 `unavailable` 并要求模型跑项目命令补充证据 | 引入 `typescript` 运行时解析会把 8MB 编译器塞进 Electron 主进程;宁可少判,不许假判
+- 2026-12-17 | `verify_turn` 未覆盖的 acceptance 一律 `unverified`(不是"默认完成") | 约束"与用户输入 message 比对"要能证明;默认完成等于把遗漏制度化
+- 2026-12-17 | 能力探测只做只读扫描(skill 目录 + 注册表快照),不做 CLI 探测 | 扫 `which` 需要 spawn 且跨平台差异大;skill/工具/MCP 已覆盖绝大多数复用场景
+- 2026-12-17 | 中文相似度补 bigram 覆盖(`优化简历` ↔ `简历优化`) | 纯 token 交集对中文恒为 0,能力探测会永远返回空表
 
 - 2026-12-16 | G3 落地(v5):`src/pipeline/{types,brief,locate,checkpoint,trace,controller}.ts` + `plan_write`/`locate_path` 两个工具 + `abort(sessionId?, mode)`/`resumeFromCheckpoint`/`listCheckpoints` + `pipeline` 事件 + 桌面 `StepTimeline`;`runTurn` 拆成"推进用户消息 + `continueTurn`",续跑复用同一 `continueTurn` | 用户要求"在 iteration 分支按新 skill 新增后续功能";续跑必须复用主循环本体,否则暂停/正常两条路径会慢慢长出两套行为
 - 2026-12-16 | 中断三态:`pause`(默认,保留断点与 partial)/ `cancel`(关步骤、推阶段、留断点)/ `discard`(关步骤、推阶段、删断点);暂停时步骤置 `waiting-user`,不推阶段,不压缩 | 只有"保留断点"的暂停才叫可续;`discard` 才允许真的丢掉内容
@@ -804,10 +821,10 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 | message 先成摘要再分步骤 | §6.8 ingest / plan | `TaskBrief.acceptance` 非空;`steps[]` 每步 `doneWhen` 非空 |
 | 先查指定位置,再扫最外层相似命名目录,再递归 | §6.8 locate 4 级 + 相似度打分 | 造"相似命名目录"临时树,断言 `level=2` 命中且 `candidates` 有分数 |
 | 全找不到则挂起,后续步骤命中再引用 | §6.8 `suspended` + `resolveSuspended` | 断言挂起后**后续步骤仍执行**,且命中时 `reused` 被记录 |
-| 编辑前先发现 skill/工具/第三方并复用 | §6.8 capability 顺序 | 有可复用项时不可能出现"新建实现";无复用项时 `evidence` 有理由 |
+| 编辑前先发现 skill/工具/第三方并复用 | §6.8 capability 顺序;`find_capability` + `probeCapabilities` | 有可复用项时能列出(名字 + 分数);无复用项时 `summary` 明确"没有可复用的";`capability.test` 覆盖命中与空命中 |
 | 编辑遵守权限约定 | §6.4 gate 在 act 前执行 | 敏感写入必过 gate,handoff 时文件未被修改(mtime 断言) |
-| 编辑后校验语法 / 是否符合步骤 | §6.8 verify-step 两层 | 注入语法错误 → 步骤 `failed` 且不进入下一步 |
-| 完成后与原始 message 比对 | §6.8 verify-turn `TurnVerdict` | 故意漏做一条 acceptance → 出现在 `missing`,回答不说"已完成" |
+| 编辑后校验语法 / 是否符合步骤 | §6.8 verify-step 两层;`verify_step` + `verifyStep` | 注入语法错误 → `ok:false` 且步骤不前进;doneWhen 无结论不算过;第三次仍不过 → `escalated:true` 且状态 `failed`;无校验记录标 done 直接抛错 |
+| 完成后与原始 message 比对 | §6.8 verify-turn `TurnVerdict`;`verify_turn` + `verifyTurn` | 故意漏做一条 acceptance → 出现在 `unverified` 且 `escalated:true`,回答必须说明缺口 |
 | 每步可追踪 | §6.9 `TraceEvent` + §7 traces jsonl | 由 trace 能重建"阶段→步骤→工具"完整时间线 |
 | 可中断、保留中断点、从中断点继续 | §6.9 pause/checkpoint/resume | kill 进程后 resume,已完成步骤不重跑、未完成步骤继续 |
 | 每步完整思考过程 + 步骤状态 | §6.1 `thinking_delta.stepId` + `step` 事件 + UI 时间线 | 每步都有 `reasoningSummary` 与状态流转记录(`pending→running→done` 可断言) |
@@ -836,8 +853,12 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 | R4 追踪 | `src/pipeline/trace.ts` | `FileTraceSink`(append + 串行队列 + `seq`) | `~/.sigma/traces/<sid>.jsonl`;`traceDir` 可注入 |
 | R4 中断 | `src/core/loop.ts` / `src/agent/engine.ts` | `continueTurn` + `TurnDeps.lifecycle`(`shouldPause`/`onIteration`/`onToolStart`/`onToolEnd`)/ `TurnSummary.interrupted` | engine `abort(sessionId?, mode)`、`resumeFromCheckpoint`、`listCheckpoints`;`guardNewTurn` 统一"同会话串行 + 全局 ≤3" |
 | R4 续跑 UI | `desktop/renderer/src/components/StepTimeline.vue` + `store.ts` | 折叠式步骤时间线;`waiting-user` 时出"继续执行/放弃断点";IPC `sigma:resume-checkpoint`、`sigma:list-checkpoints` | 挂在 `Composer.vue` 的 `GrantDialog` 之前 |
+| R3 校验 | `src/pipeline/verify.ts` | `createSyntaxChecker`(JSON/JS/shell,其余 `unavailable`)/ `verifyStep`(两层)/ `verifyTurn`(`TurnVerdict`)/ `describeVerdict` | `verify_step`、`verify_turn` 两工具走 `ctx.plan`;`MAX_VERIFY_ATTEMPTS=2` 后 `escalated` |
+| R3 能力 | `src/pipeline/capability.ts` | `probeCapabilities`(skill 目录 + 工具名 + MCP 名)/ `matchCapabilities`(token + 编辑距离 + 中文 bigram)/ `describeCapabilities` | `find_capability` 工具读 `ToolContext.capabilities`(engine 构造 runner 时填 `registry.names()` 与已连 MCP) |
+| R3 挂起接回 | `src/pipeline/controller.ts` | `resolveSuspended`(认 `status==='suspended'` 与结构化 `suspended`)/ `recordVerification` / `recordVerdict` / `attemptsOf` | `locate_path` 命中即接回(回 `resolvedStepId`);`turn-verdict` 事件 → `store.state.verdict` → `StepTimeline` 结论条 |
+| R3 假完成门 | `src/pipeline/controller.ts` | `update()` 在 `status==='done'` 且 `attemptsOf===0` 时抛错 | 无 `verify_step` 记录就标 done 必失败,提示词与代码双保险 |
 
-**尚未实现(按顺序接着做)**:G4 —— `verify-step`(语法 + `doneWhen` 两层,修复 ≤2 轮后 escalate)、`verify-turn`(`TurnVerdict {done,missing,deviations,unverified}`,类型暂未加入 `src/pipeline/types.ts` 以免 knip 报未用)、capability 探测(skill/工具/MCP/CLI 复用证据)、`resolveSuspended`(后续步骤命中挂起项直接引用)、CLI 的续跑入口(`src/cli/main.tsx` 的 Ctrl+C 仍只 `abort()`,`/continue` 类命令未做)。G3 已落地,"支持断点续跑"只在**桌面端**成立,终端版仍是无流水线路径——对外说明时必须带这个限定。
+**尚未实现(按需增量,不再拆里程碑)**:① CLI 的续跑入口(`src/cli/main.tsx` 的 Ctrl+C 仍只 `abort()`,`/continue` 类命令未做);② `escalate` 还没做成独立事件,目前靠 `turn-verdict.escalated` + 提示词约束"必须把缺项说出来";③ 能力探测结果不会自动写进步骤的 `reused`,要模型自己写。G3/G4 已落地,但"支持断点续跑"与"步骤时间线"只在**桌面端**成立,终端版仍是无流水线路径,对外说明必须带这个限定。
 
 验证命令:`pnpm typecheck && pnpm typecheck:desktop && pnpm lint && pnpm knip && pnpm test`。
-本机(Windows,无 bash)基线:`src/hooks/runner.test.ts` 1 例 + `src/tools/bash.test.ts` 1 例因缺 bash 失败(共 289 例中 2 失败),属既有环境性失败;判断回归看"是否新增失败项"。
+本机(Windows,无 bash)基线:`src/hooks/runner.test.ts` 1 例 + `src/tools/bash.test.ts` 1 例因缺 bash 失败(共 306 例中 2 失败),属既有环境性失败;判断回归看"是否新增失败项"。
