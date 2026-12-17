@@ -76,7 +76,8 @@ export interface EngineSnapshot {
  * 使多个会话可以并行流式输出而互不串台。notice 是全局通知,不带 sessionId。
  */
 export type EngineEvent
-  = | { type: 'user-message', sessionId: string, text: string }
+  = | /** injected=true 表示运行中注入(injectMessage):并入当前轮次,不开新轮次 */
+    { type: 'user-message', sessionId: string, text: string, injected?: boolean }
     | { type: 'agent-event', sessionId: string, event: AgentEvent }
     | { type: 'turn-end', sessionId: string, summary: TurnSummary }
     | { type: 'turn-error', sessionId: string, message: string, auth?: boolean, aborted?: boolean }
@@ -104,6 +105,11 @@ export type EngineEvent
 export type SendMessageResult
   = | { ok: true, summary: TurnSummary }
     | { ok: false, error: string, auth?: boolean, aborted?: boolean, limitReached?: boolean, paused?: boolean, stale?: boolean }
+
+/** injectMessage 的结果:注入不跑完整回合,没有 TurnSummary */
+export type InjectMessageResult
+  = | { ok: true, injected: true }
+    | { ok: false, error: string }
 
 export interface SavedAttachment {
   path: string
@@ -155,6 +161,8 @@ export interface AgentEngine {
   onEvent: (listener: (event: EngineEvent) => void) => () => void
   /** 发送一条用户输入并跑完整回合(事件经 onEvent 流出,带 sessionId) */
   sendMessage: (text: string) => Promise<SendMessageResult>
+  /** 向正在执行回合的会话注入一条用户消息:不中断当前任务,模型下一次迭代即可看到;空闲会话拒绝 */
+  injectMessage: (text: string, sessionId?: string) => Promise<InjectMessageResult>
   /** 中断指定会话的回合(默认当前会话):默认暂停并写断点,只在用户显式要求时丢弃 */
   abort: (sessionId?: string, mode?: import('../pipeline/types').InterruptMode) => void
   /** 从最近断点续跑(默认当前会话);断点与当前上下文对不上时拒绝并说明差异 */

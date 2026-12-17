@@ -142,6 +142,7 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
 
   ipcMain.handle('sigma:snapshot', (_event, sessionId?: string) => engine.snapshot(sessionId))
   ipcMain.handle('sigma:send', (_event, text: string) => engine.sendMessage(text))
+  ipcMain.handle('sigma:inject', (_event, text: string, sessionId?: string) => engine.injectMessage(text, sessionId))
   ipcMain.handle('sigma:abort', (_event, sessionId?: string, mode?: InterruptMode) => engine.abort(sessionId, mode))
   ipcMain.handle('sigma:resume-checkpoint', (_event, sessionId?: string) => engine.resumeFromCheckpoint(sessionId))
   ipcMain.handle('sigma:list-checkpoints', () => engine.listCheckpoints())

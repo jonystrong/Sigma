@@ -1453,6 +1453,30 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
       return driveTurn(runner, () => runTurn(runner.session, text, runner.deps))
     },
+    async injectMessage(text, sessionId?) {
+      const runner = runners.get(sessionId ?? activeId)
+      if (!runner)
+        return { ok: false, error: '会话不存在或尚未装载' }
+      // 只对运行中的会话生效:空闲会话请走 sendMessage 走完整回合流水线
+      if (!runner.controller)
+        return { ok: false, error: '当前会话没有正在执行的任务' }
+      // 直接入列,不打断当前回合:模型下一次迭代 streamAssistant 时自然带上;
+      // 请求层(toApiMessages)会把连续同角色消息合并,保证 Messages API 的交替约束不被打破
+      runner.session.messages.push({
+        role: 'user',
+        content: [
+          { type: 'text', text },
+        ],
+      })
+      emit({
+        type: 'user-message',
+        sessionId: runner.id,
+        text,
+        injected: true,
+      })
+      await persistRunner(runner)
+      return { ok: true, injected: true }
+    },
     async resumeFromCheckpoint(sessionId?: string) {
       const runner = runnerOf(sessionId)
       const rejection = guardNewTurn(runner)

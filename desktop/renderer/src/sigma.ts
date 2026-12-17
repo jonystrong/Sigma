@@ -2,7 +2,7 @@
  * window.sigma 桥的镜像类型:与 desktop/preload/index.ts 保持一致。
  * 引擎侧契约经 import type 引入(构建时擦除,不进产物)。
  */
-import type { AuthField, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, ModelListInfo, ModelProfile, ModelProfilesInfo, UpstreamFormat } from '../../../src/agent/types'
+import type { AuthField, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, FileChange, FileChangeRecord, GrantRequestDetail, InjectMessageResult, ModelListInfo, ModelProfile, ModelProfilesInfo, UpstreamFormat } from '../../../src/agent/types'
 import type { AgentEvent, AgentMessage } from '../../../src/core/types'
 import type { PermissionMode, PermissionRequest } from '../../../src/permissions/types'
 import type { Checkpoint, InterruptMode, TurnPlan } from '../../../src/pipeline/types'
@@ -112,6 +112,8 @@ export type { FileChangeRecord }
 export interface SigmaBridge {
   snapshot: (sessionId?: string) => Promise<EngineSnapshot>
   send: (text: string) => Promise<SendMessageResult>
+  /** 向运行中的会话注入一条用户消息(不中断当前任务);空闲会话返回 ok:false */
+  inject: (text: string, sessionId?: string) => Promise<InjectMessageResult>
   abort: (sessionId?: string, mode?: InterruptMode) => Promise<void>
   /** 从断点续跑:断点与当前上下文对不上时返回 stale,由用户决定下一步 */
   resumeFromCheckpoint: (sessionId?: string) => Promise<SendMessageResult>

@@ -152,11 +152,23 @@ function takeLeadingSystem(messages: AgentMessage[]): { systemExtra: string[], r
 }
 
 function toApiMessages(messages: AgentMessage[]): Anthropic.MessageParam[] {
-  // system 角色的 content 联合类型与块消息不兼容;M1 不会产生 system 消息,整体收窄
-  return messages.map(message => ({
-    role: message.role as Anthropic.MessageParam['role'],
-    content: message.content.map(toApiBlock).filter(block => block !== null),
-  })) as Anthropic.MessageParam[]
+  // system 角色的 content 联合类型与块消息不兼容;M1 不会产生 system 消息,整体收窄。
+  // 运行中注入(injectMessage)会在 tool_use/tool_result 序列之间插入独立 user 消息,
+  // Messages API 要求 user/assistant 严格交替,这里把连续同角色的块合并进同一条再下发。
+  const params: Anthropic.MessageParam[] = []
+  for (const message of messages) {
+    const role = message.role as Anthropic.MessageParam['role']
+    const content = message.content.map(toApiBlock).filter(block => block !== null)
+    const last = params[params.length - 1]
+    if (last && last.role === role) {
+      const blocks = last.content as Anthropic.ContentBlockParam[]
+      blocks.push(...content)
+    }
+    else {
+      params.push({ role, content } as Anthropic.MessageParam)
+    }
+  }
+  return params
 }
 
 function toApiBlock(block: ContentBlock): Anthropic.ContentBlockParam | null {

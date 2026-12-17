@@ -94,6 +94,8 @@ export interface SigmaState {
   input: string
   /** 待发送附件,随消息一起组装为文本块,发送开始后清空 */
   attachments: FileContent[]
+  /** 排队消息:busy 时入队,上一轮结束后按发送顺序自动续跑;随会话切换保存/恢复 */
+  messageQueue: QueuedMessage[]
   /** 当前权限模式,bootstrap 时从引擎读取 */
   permissionMode: PermissionMode
   sessions: SessionSummary[]
@@ -131,6 +133,7 @@ interface SessionView {
   choice: { requestId: string, request: ChoiceRequest } | null
   totals: { inputTokens: number, outputTokens: number }
   pendingTurn: number | null
+  messageQueue: QueuedMessage[]
   /** 该会话最近的流水线快照:后台会话也留着,切回时直接可见 */
   pipeline: TurnPlan | null
   /** 该会话最近的诉求比对结论 */
@@ -180,6 +183,7 @@ export const state = reactive<SigmaState>({
   fileChanges: [],
   toolbarChangeRequest: null,
   pendingTurn: null,
+  messageQueue: [],
 })
 
 /**
@@ -250,6 +254,7 @@ function blankView(): SessionView {
     choice: null,
     totals: { inputTokens: 0, outputTokens: 0 },
     pendingTurn: null,
+    messageQueue: [],
     pipeline: null,
     verdict: null,
   }
@@ -289,6 +294,7 @@ function cacheCurrentView(): void {
     choice: state.choice,
     totals: { ...state.totals },
     pendingTurn: state.pendingTurn,
+    messageQueue: state.messageQueue,
   })
 }
 
@@ -308,6 +314,7 @@ function restoreView(sessionId: string): void {
     ? { ...view.totals }
     : { inputTokens: 0, outputTokens: 0 }
   state.pendingTurn = view?.pendingTurn ?? null
+  state.messageQueue = view?.messageQueue ?? []
 }
 
 /** composer 双向绑定助手 */
@@ -1030,6 +1037,8 @@ function focusView(sessionId: string): void {
   }
   activeSessionId = sessionId
   restoreView(sessionId)
+  // 切回空闲会话:队列里还有没发完的,继续按序发送
+  flushQueuedHead(sessionId)
   // 立刻切到目标会话的缓存,避免异步装载期间还显示上一个会话的变更记录
   state.fileChanges = [
     ...changesOf(sessionId),
@@ -1094,14 +1103,22 @@ function applyGlobalEvent(event: EngineEvent): boolean {
   }
 }
 
+/** user 消息上屏:运行中注入并入当前轮次(不开新轮次),普通消息开新轮次 */
+function pushUserEntry(view: SessionView, text: string, injected?: boolean): void {
+  if (injected) {
+    pushEntry({ kind: 'user', text, turn: view.pendingTurn ?? undefined }, view)
+    return
+  }
+  view.pendingTurn = view.turns.length + 1
+  pushEntry({ kind: 'user', text, turn: view.pendingTurn }, view)
+}
+
 function handleEvent(event: EngineEvent): void {
   if (applyGlobalEvent(event))
     return
   switch (event.type) {
     case 'user-message': {
-      const view = viewOf(event.sessionId)
-      view.pendingTurn = view.turns.length + 1
-      pushEntry({ kind: 'user', text: event.text, turn: view.pendingTurn }, view)
+      pushUserEntry(viewOf(event.sessionId), event.text, event.injected)
       break
     }
     case 'agent-event':
@@ -1141,6 +1158,8 @@ function handleEvent(event: EngineEvent): void {
         // 回合已结束仍未答复的权限/选择弹窗视为过期(abort 会 cancelAll)
         view.permission = null
         view.choice = null
+        // 上一轮任务结束:按排队顺序续发下一条(仅当前显示会话)
+        flushQueuedHead(event.sessionId)
       }
       break
     }
@@ -1244,10 +1263,142 @@ function composeMessage(text: string): string {
   return payload
 }
 
+/** 排队消息:busy 时入队,上一轮结束后按发送顺序自动续跑 */
+export interface QueuedMessage {
+  id: string
+  /** 组装后的最终 payload(附件已并入);编辑、注入、删除回填都用它 */
+  text: string
+  createdAt: number
+}
+
+let queueSeq = 0
+
+/** busy 时入队:附件此刻并入 payload,输入框与附件区随即清空 */
+function enqueueMessage(text: string): void {
+  const view = viewOf(currentSessionId())
+  const payload = composeMessage(text)
+  view.messageQueue.push({
+    id: `q-${++queueSeq}`,
+    text: payload,
+    createdAt: Date.now(),
+  })
+  state.input = ''
+  state.attachments = []
+  pushEntry({ kind: 'info', text: '已加入队列,当前任务完成后按顺序自动发送' }, view)
+}
+
+/** 发送单条排队消息(队列项已是最终 payload,不再走 composeMessage) */
+async function sendQueuedItem(sessionId: string, item: QueuedMessage): Promise<void> {
+  const view = viewOf(sessionId)
+  try {
+    const result = await sigma().send(item.text)
+    // 全局并发已满:放回队首,等下一轮 busy=false 或切回会话时重试
+    if (!result.ok && result.limitReached) {
+      view.messageQueue.unshift(item)
+      pushNotice('warn', `排队消息暂缓:${result.error}`)
+    }
+  }
+  catch (error) {
+    view.messageQueue.unshift(item)
+    pushError(error instanceof Error
+      ? error.message
+      : String(error), view)
+  }
+}
+
+/** 回合结束后续发队头;只处理当前显示会话,后台会话切回时再发 */
+function flushQueuedHead(sessionId: string): void {
+  if (sessionId !== currentSessionId())
+    return
+  const view = viewOf(sessionId)
+  if (view.busy)
+    return
+  const item = view.messageQueue.shift()
+  if (item)
+    void sendQueuedItem(sessionId, item)
+}
+
+/** 编辑排队消息文本;清成空白视为删除该项 */
+export function updateQueuedText(id: string, text: string): void {
+  const item = state.messageQueue.find(q => q.id === id)
+  if (!item)
+    return
+  const trimmed = text.trim()
+  if (!trimmed) {
+    const index = state.messageQueue.indexOf(item)
+    if (index >= 0)
+      state.messageQueue.splice(index, 1)
+    return
+  }
+  item.text = text.trim()
+}
+
+/** 删除排队消息:内容回填输入框,已有草稿时换行拼接不丢失 */
+export function removeQueued(id: string): void {
+  const index = state.messageQueue.findIndex(q => q.id === id)
+  if (index < 0)
+    return
+  const [item] = state.messageQueue.splice(index, 1)
+  if (!item)
+    return
+  state.input = state.input.trim()
+    ? `${state.input}\n\n${item.text}`
+    : item.text
+}
+
+/** 拖拽重排:把 fromIndex 的项移动到 toIndex */
+export function reorderQueued(from: number, to: number): void {
+  if (from === to || from < 0 || to < 0)
+    return
+  if (from >= state.messageQueue.length || to >= state.messageQueue.length)
+    return
+  const [item] = state.messageQueue.splice(from, 1)
+  if (!item)
+    return
+  state.messageQueue.splice(to, 0, item)
+}
+
+/** 立即发送:busy 时注入运行中的会话(不中断当前任务),空闲时直接发送 */
+export async function injectQueued(id: string): Promise<void> {
+  const sessionId = currentSessionId()
+  const item = state.messageQueue.find(q => q.id === id)
+  if (!item)
+    return
+  try {
+    if (state.busy) {
+      const result = await sigma().inject(item.text, sessionId)
+      if (!result.ok) {
+        pushNotice('warn', `注入失败:${result.error}`)
+        return
+      }
+    }
+    else {
+      const result = await sigma().send(item.text)
+      if (!result.ok && result.limitReached) {
+        pushNotice('warn', `发送失败:${result.error}`)
+        return
+      }
+    }
+    const index = state.messageQueue.findIndex(q => q.id === id)
+    if (index >= 0)
+      state.messageQueue.splice(index, 1)
+  }
+  catch (error) {
+    pushNotice('warn', `发送失败:${error instanceof Error
+      ? error.message
+      : String(error)}`)
+  }
+}
+
 /** 发送输入:有附件时组装最终 payload,发送开始即清空附件与输入框 */
 export async function sendMessage(text: string): Promise<void> {
-  if (state.busy || (!text.trim() && state.attachments.length === 0))
+  if (!text.trim() && state.attachments.length === 0)
     return
+  // 正在执行:消息不丢,入队等上一轮结束后按序自动发送
+  if (state.busy) {
+    enqueueMessage(text)
+    return
+  }
   const payload = composeMessage(text)
   const attachments = state.attachments
   state.input = ''

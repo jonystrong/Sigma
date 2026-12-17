@@ -57,10 +57,10 @@ function discard(): void {
         :class="`st-${step.status}`"
       >
         <span class="id">{{ step.id }}</span>
-        <span class="title">{{ step.title }}</span>
+        <span class="title" :title="step.title">{{ step.title }}</span>
         <span class="status">{{ statusOf(step.status) }}</span>
         <span v-if="step.reused" class="reused">复用 {{ step.reused }}</span>
-        <div v-if="step.evidence.length > 0" class="evidence">
+        <div v-if="step.evidence.length > 0" class="evidence" :title="step.evidence.slice(-2).join(' · ')">
           {{ step.evidence.slice(-2).join(' · ') }}
         </div>
       </li>
@@ -145,13 +145,19 @@ function discard(): void {
   border-top: 1px dashed rgba(255, 255, 255, 0.06);
 }
 .step .id {
+  flex-shrink: 0;
   opacity: 0.5;
   min-width: 18px;
 }
 .step .title {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .step .status {
+  flex-shrink: 0;
   opacity: 0.75;
 }
 .st-done .status {
@@ -167,12 +173,21 @@ function discard(): void {
   color: #ffb454;
 }
 .reused {
+  flex-shrink: 0;
+  max-width: 30%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   opacity: 0.6;
 }
 .evidence {
   flex-basis: 100%;
-  opacity: 0.55;
+  min-width: 0;
   padding-left: 26px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  opacity: 0.55;
 }
 .steps-actions {
   display: flex;

@@ -410,6 +410,50 @@ describe('agentEngine', () => {
     expect(agentEvents.some(a => a?.type === 'tool_result' && a.isError)).toBe(true)
   })
 
+  it('injectMessage appends a user message into a running turn without interrupting it', async () => {
+    const { engine, events } = await makeEngine(
+      [
+        {
+          toolUse: {
+            id: 'p1',
+            name: 'danger',
+            input: { path: 'x' },
+          },
+        },
+        { text: '完成' },
+      ],
+      [
+        fakeTool('danger', 'dangerFullAccess', 'ran'),
+      ],
+    )
+
+    const pending = engine.sendMessage('执行任务')
+    const requestEvent = await vi.waitFor(async () => {
+      const found = events.find(e => e.type === 'permission-request')
+      if (!found)
+        throw new Error('waiting for permission-request')
+      return found
+    })
+    const requestId = (requestEvent as Extract<EngineEvent, { type: 'permission-request' }>).requestId
+
+    // 回合挂在权限确认上:此刻注入一条补充消息,不打断当前任务
+    const injected = await engine.injectMessage('补充:只处理 x')
+    expect(injected.ok).toBe(true)
+    expect(events.some(e => e.type === 'user-message' && e.injected === true)).toBe(true)
+
+    engine.resolvePermission(requestId, true)
+    const result = await pending
+    expect(result.ok).toBe(true)
+
+    const texts = engine.history()
+      .flatMap(m => m.content.filter(b => b.type === 'text').map(b => (b as { text: string }).text))
+    expect(texts).toContain('补充:只处理 x')
+
+    // 回合已结束:空闲会话注入被拒绝
+    const idle = await engine.injectMessage('再来一条')
+    expect(idle.ok).toBe(false)
+  })
+
   it('manages the user model list persistently', async () => {
     const { engine, dir } = await makeEngine([])
 

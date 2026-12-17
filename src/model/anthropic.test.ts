@@ -365,6 +365,82 @@ describe('anthropicClient', () => {
     })
   })
 
+  it('merges consecutive user messages (injected input) to keep roles alternating', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const client = await serve([
+      { event: 'message_start', data: messageStart },
+      {
+        event: 'content_block_start',
+        data: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'text', text: '' },
+        },
+      },
+      {
+        event: 'content_block_delta',
+        data: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'ok' },
+        },
+      },
+      {
+        event: 'content_block_stop',
+        data: { type: 'content_block_stop', index: 0 },
+      },
+      {
+        event: 'message_delta',
+        data: {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn', stop_sequence: null },
+          usage: { output_tokens: 2 },
+        },
+      },
+      {
+        event: 'message_stop',
+        data: { type: 'message_stop' },
+      },
+    ], (body) => {
+      bodies.push(body)
+    })
+
+    const request = requestOf({
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '第一问' },
+          ],
+        },
+        // injectMessage 在运行中追加的独立 user 消息:请求层必须合并,否则违反角色交替
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '运行中补充' },
+          ],
+        },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '回答' },
+          ],
+        },
+      ],
+    })
+    await collect(client.stream(request))
+
+    expect(bodies).toHaveLength(1)
+    const body = bodies[0] as { messages: Array<{ role: string, content: Array<Record<string, unknown>> }> }
+    expect(body.messages).toHaveLength(2)
+    expect(body.messages[0]?.role).toBe('user')
+    expect(body.messages[0]?.content).toEqual([
+      { type: 'text', text: '第一问' },
+      { type: 'text', text: '运行中补充' },
+    ])
+    expect(body.messages[1]?.role).toBe('assistant')
+  })
+
   it('merges a leading system message into the system param', async () => {
     const bodies: Record<string, unknown>[] = []
     const client = await serve([

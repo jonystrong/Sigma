@@ -33,6 +33,7 @@ import {
 } from '../store'
 import ChoiceDialog from './ChoiceDialog.vue'
 import GrantDialog from './GrantDialog.vue'
+import MessageQueue from './MessageQueue.vue'
 import PermissionDialog from './PermissionDialog.vue'
 import StepTimeline from './StepTimeline.vue'
 
@@ -160,8 +161,9 @@ function addWorkingDir(): void {
 }
 
 function doSend(): void {
-  if (state.busy)
+  if (!canSend.value)
     return
+  // busy 时 sendMessage 内部自动入队:当前任务完成后按发送顺序自动执行
   recordSentInput(state.input)
   void sendMessage(state.input)
 }
@@ -257,6 +259,8 @@ onUnmounted(() => {
     <div v-if="statusLine" class="status">
       {{ statusLine }}
     </div>
+    <!-- 待执行消息队列:busy 时入队,按序自动发送,可编辑/拖拽/删除/立即注入 -->
+    <MessageQueue />
     <!-- 权限确认紧贴输入框上方,与输入区保持衔接 -->
     <StepTimeline />
     <GrantDialog />
@@ -353,6 +357,15 @@ onUnmounted(() => {
         </span>
         <button v-if="state.busy" class="send stop" title="停止" @click="abort">
           ⏹
+        </button>
+        <button
+          v-if="state.busy"
+          class="send"
+          :disabled="!canSend"
+          title="加入队列(当前任务完成后自动发送)"
+          @click="doSend"
+        >
+          ＋
         </button>
         <button v-else class="send" title="发送" :disabled="!canSend" @click="doSend">
           ➤
@@ -559,6 +572,11 @@ onUnmounted(() => {
   background: var(--accent);
   color: var(--bg);
   font-weight: 600;
+}
+
+/* 停止/加入队列相邻时只保留第一个 auto margin,整组贴最右,避免空间被平分 */
+.send + .send {
+  margin-left: 0;
 }
 
 .send:hover {
