@@ -9,6 +9,8 @@ export interface MemorySegment {
   /** `${sessionId}#0001`,全局唯一,摘要里的指针就是它 */
   id: string
   sessionId: string
+  /** 归档时会话所属工作目录:工作组之间检索记忆时据此隔离(旧数据可能缺失) */
+  cwd?: string
   /** 会话内递增序号(从 1 开始) */
   seq: number
   /** 归档覆盖的消息下标区间 [from, to) */
@@ -37,6 +39,8 @@ export interface MemoryHit {
 
 export interface ArchiveInput {
   sessionId: string
+  /** 会话所属工作目录:落进索引供按工作组过滤;缺省表示不限定(旧行为) */
+  cwd?: string
   messages: AgentMessage[]
   /** 只归档 [from, to) 这一段 */
   from: number
@@ -51,8 +55,11 @@ export interface MemoryStore {
   saveSummary: (segment: MemorySegment, summary: string) => Promise<string>
   /** 全量索引(新在前) */
   index: () => Promise<MemorySegment[]>
-  /** 关键词检索:扫归档原文,返回命中片段与指针 */
-  search: (query: string, options?: { limit?: number, sessionId?: string }) => Promise<MemoryHit[]>
+  /**
+   * 关键词检索:扫归档原文,返回命中片段与指针。
+   * cwd 用于按工作目录隔离:只返回同组的段;不传则不限定(向后兼容)。
+   */
+  search: (query: string, options?: { limit?: number, sessionId?: string, cwd?: string }) => Promise<MemoryHit[]>
   /** 按指针取回原文(可只取一段),用于模型自查 */
   read: (segmentId: string, range?: [number, number]) => Promise<AgentMessage[]>
 }

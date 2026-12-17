@@ -250,6 +250,8 @@ interface SessionRunner {
   stream: { buffer: string }
   /** 会话恢复时的来源文件;组目录会话继续写回原目录,新建会话为空(=默认目录) */
   sessionFile?: string
+  /** 会话所属工作目录的 git 分支;按会话保存,快照返回自己的而非全局那一个 */
+  branch: string
 }
 
 /**
@@ -262,7 +264,7 @@ async function ensureInitialRunner(params: {
   currentCwd: string
   openRunner: (id: string) => Promise<SessionRunner>
   applyCwd: (dir: string) => Promise<void>
-  makeRunner: (session: Session) => SessionRunner
+  makeRunner: (session: Session) => Promise<SessionRunner>
   notify: (text: string) => void
 }): Promise<SessionRunner> {
   const { sessionsDir, groupDirs, currentCwd, openRunner, applyCwd, makeRunner, notify } = params
@@ -286,7 +288,7 @@ async function ensureInitialRunner(params: {
   catch {
     // 恢复失败(文件缺失/损坏):落到下方新建会话
   }
-  return makeRunner(createSession(currentCwd))
+  return await makeRunner(createSession(currentCwd))
 }
 
 /**
@@ -771,10 +773,25 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
   registry.register(verifyStepTool)
   registry.register(verifyTurnTool)
 
-  const systemPrompt = `${SYSTEM_PROMPT}\n\n${await buildSystemPrompt({
-    cwd: currentCwd,
-    toolNames: registry.names(),
-  })}`
+  /**
+   * 系统提示词按工作目录隔离:git 状态与 AGENTS.md/CLAUDE.md 都属于具体目录,
+   * 全局共用一份会让别的工作组对话带上旧目录的 git 信息。按 cwd 缓存,同组复用。
+   * 缓存 Promise 而非结果,避免并发会话对同一目录重复跑 git 命令。
+   */
+  const systemCache = new Map<string, Promise<string>>()
+  const systemPromptFor = (cwd: string): Promise<string> => {
+    const key = resolve(cwd)
+    let cached = systemCache.get(key)
+    if (!cached) {
+      cached = buildSystemPrompt({
+        cwd: key,
+        toolNames: registry.names(),
+      })
+        .then(dynamic => `${SYSTEM_PROMPT}\n\n${dynamic}`)
+      systemCache.set(key, cached)
+    }
+    return cached
+  }
 
   /** 已连上的 MCP 服务名:能力探测据此建议"用 MCP 而不是自己写" */
   const connectedMcp: string[] = []
@@ -810,15 +827,31 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
 
   await connectConfiguredMcp()
 
-  let branch = await gitBranch(currentCwd)
+  /** git 分支按工作目录缓存,快照返回的是会话所属目录的分支,不是全局那一个 */
+  const branchCache = new Map<string, string>()
+  const branchFor = async (cwd: string): Promise<string> => {
+    const key = resolve(cwd)
+    let value = branchCache.get(key)
+    if (value === undefined) {
+      value = await gitBranch(key)
+      branchCache.set(key, value)
+    }
+    return value
+  }
   if (configWarning)
     emit({ type: 'notice', text: configWarning, level: 'warn' })
   if (credentialsWarning)
     emit({ type: 'notice', text: credentialsWarning, level: 'warn' })
 
   /** 构造一个会话 runner:独立的 session/tracker/context/deps,事件统一带 sessionId */
-  const makeRunner = (session: Session): SessionRunner => {
+  const makeRunner = async (session: Session): Promise<SessionRunner> => {
     const tracker = new UsageTracker()
+    // 会话归属目录决定它看到的 git 快照/指令文件/记忆分区,全部按 cwd 取
+    const sessionCwd = resolve(session.cwd ?? currentCwd)
+    const [system, branch] = await Promise.all([
+      systemPromptFor(sessionCwd),
+      branchFor(sessionCwd),
+    ])
     /** 流式半截文本:暂停时写进断点的 partial,让用户知道停在哪句话上 */
     const stream = { buffer: '' }
     const context: ToolContext = { cwd: session.cwd ?? currentCwd, env: {}, signal: undefined }
@@ -850,7 +883,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     const deps: TurnDeps = {
       model: clientRef.current,
       modelId: model,
-      system: systemPrompt,
+      system,
       maxTokens: DEFAULT_MAX_TOKENS,
       tools: registry,
       permissions: {
@@ -906,6 +939,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
         summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
         memory,
+        // 归档带会话当前目录,memory_search 据此按工作组隔离
+        cwd: () => context.cwd,
       },
       lifecycle: {
         shouldPause: () => pipeline.shouldPause(),
@@ -932,6 +967,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       deps,
       pipeline,
       stream,
+      branch,
     }
   }
 
@@ -1019,7 +1055,8 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       throw new Error(`不是有效目录: ${resolved}`)
 
     currentCwd = resolved
-    branch = await gitBranch(resolved)
+    // 预热新目录的 git 分支缓存;快照仍按各会话自己的目录取分支
+    await branchFor(resolved)
     config.cwd = resolved
     await saveConfig({ ...config }, configPath)
   }
@@ -1086,7 +1123,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     if (!target)
       throw new Error(`找不到会话 ${id}`)
     const restored = await loadSessionFile(target.file)
-    const runner = makeRunner(restored)
+    const runner = await makeRunner(restored)
     runner.sessionFile = target.file
     runners.set(id, runner)
     return runner
@@ -1106,6 +1143,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     const { forkId, sourceId, turnIndex, prior, runner } = params
     const segment = await memory.archive({
       sessionId: forkId,
+      cwd: runner.context.cwd,
       messages: prior,
       from: 0,
       to: prior.length,
@@ -1285,10 +1323,18 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
     get cwd() {
       return currentCwd
     },
+    cwdOf(sessionId?: string): string {
+      // 失效的会话 id(刚删/尚未装载)回退到全局目录,不让右侧文件树加载失败
+      const runner = sessionId
+        ? runners.get(sessionId)
+        : runners.get(activeId)
+      return runner?.context.cwd ?? currentCwd
+    },
     snapshot(sessionId?: string): EngineSnapshot {
       const runner = runnerOf(sessionId)
       return {
-        cwd: currentCwd,
+        // 按会话自己的目录,而不是全局 currentCwd:多组并发时二者会分叉
+        cwd: runner.context.cwd,
         sessionId: runner.id,
         ...(runner.session.title
           ? { title: runner.session.title }
@@ -1297,7 +1343,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         contextTokens: estimateTokens(runner.session.messages),
         model: depsOfActive()?.modelId ?? model,
         mode: runner.deps.permissions.mode,
-        branch,
+        branch: runner.branch,
         credentialSource: authConfigured ? 'credentials.json' : '未配置',
         credentialsPath,
         authConfigured,
@@ -1387,7 +1433,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       // 新组:先切目录,新会话才归属该目录;不影响其他正在运行的会话
       if (cwd && resolve(cwd) !== currentCwd)
         await applyCwd(cwd)
-      const runner = makeRunner(createSession(currentCwd))
+      const runner = await makeRunner(createSession(currentCwd))
       runners.set(runner.id, runner)
       activeId = runner.id
       emitSessionChanged(runner)
@@ -1500,6 +1546,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       // 工作目录即会话分组:当前会话跟随切到新组
       runner.session.cwd = currentCwd
       runner.context.cwd = currentCwd
+      // 系统提示词里的 git 快照/指令文件随新目录重建,分支也跟着换
+      runner.deps.system = await systemPromptFor(currentCwd)
+      runner.branch = await branchFor(currentCwd)
       // 组目录会话随分组搬家;默认目录里的新建会话保持原位
       if (runner.sessionFile && isGroupSessionFile(runner.sessionFile)) {
         const next = groupSessionFile(currentCwd, runner.id)
@@ -1567,7 +1616,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         // 落盘会让侧栏立刻冒出新的空会话,而它此刻又是活动会话,
         // 再删又会再生成一个,表现为"新会话永远删不掉"。
         // 空会话在用户真正发出消息后才随 sendMessage 落盘、进入列表。
-        const runner = makeRunner(createSession(currentCwd))
+        const runner = await makeRunner(createSession(currentCwd))
         runners.set(runner.id, runner)
         activeId = runner.id
         emitSessionChanged(runner)
@@ -1596,7 +1645,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       runner.chooser.cancelAll()
       await removeSessionById(id, sessionsDir, groupDirs())
       await removeSessionAttachments(id)
-      const freshRunner = makeRunner(createSession(currentCwd))
+      const freshRunner = await makeRunner(createSession(currentCwd))
       runners.set(freshRunner.id, freshRunner)
       activeId = freshRunner.id
       emitSessionChanged(freshRunner)
@@ -1676,7 +1725,7 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         changeOps.set(fork.id, inherited)
         await writeChangeOps(fork.id, inherited)
       })
-      const forkRunner = makeRunner(fork)
+      const forkRunner = await makeRunner(fork)
       forkRunner.sessionFile = forkFile
       runners.set(fork.id, forkRunner)
       activeId = fork.id

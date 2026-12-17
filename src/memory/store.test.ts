@@ -100,6 +100,50 @@ describe('fileMemoryStore', () => {
     expect(hits[0]!.snippet).toContain('ECONNREFUSED')
   })
 
+  it('search 按 cwd 隔离:只返回同工作组的归档,旧的无 cwd 段仍可见', async () => {
+    const { store } = await makeStore()
+    const dirA = await mkdtemp(join(tmpdir(), 'sigma-mem-A-'))
+    const dirB = await mkdtemp(join(tmpdir(), 'sigma-mem-B-'))
+    dirs.push(dirA, dirB)
+    await store.archive({
+      sessionId: 'grpA',
+      cwd: dirA,
+      messages: [
+        user('共享关键词 ALPHAONLY'),
+      ],
+      from: 0,
+      to: 1,
+    })
+    await store.archive({
+      sessionId: 'grpB',
+      cwd: dirB,
+      messages: [
+        user('共享关键词 ALPHAONLY'),
+      ],
+      from: 0,
+      to: 1,
+    })
+    // 旧数据:没有 cwd,任何组都应能看到
+    await store.archive({
+      sessionId: 'legacy',
+      messages: [
+        user('共享关键词 ALPHAONLY'),
+      ],
+      from: 0,
+      to: 1,
+    })
+
+    const inA = await store.search('ALPHAONLY', { cwd: dirA })
+    expect(inA.map(h => h.sessionId).sort()).toEqual(['grpA', 'legacy'])
+
+    const inB = await store.search('ALPHAONLY', { cwd: dirB })
+    expect(inB.map(h => h.sessionId).sort()).toEqual(['grpB', 'legacy'])
+
+    // 不传 cwd 时保持旧行为,全部可见
+    const all = await store.search('ALPHAONLY')
+    expect(all).toHaveLength(3)
+  })
+
   it('saveSummary 写 md 并把指针回填索引', async () => {
     const { store } = await makeStore()
     const segment = await store.archive({

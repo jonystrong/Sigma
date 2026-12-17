@@ -147,6 +147,8 @@ export interface ModelProfilesInfo {
 /** 引擎对外契约:宿主(UI/IPC/测试)只看这个接口 */
 export interface AgentEngine {
   readonly cwd: string
+  /** 指定会话(默认当前)的工作目录:右侧文件浏览据此定位,避免多组并发时串到全局目录 */
+  cwdOf: (sessionId?: string) => string
   /** 当前状态快照(横幅/状态栏渲染用);传 id 则取指定会话 */
   snapshot: (sessionId?: string) => EngineSnapshot
   /** 订阅引擎事件(流式增量/工具状态/权限请求/错误);返回退订函数 */

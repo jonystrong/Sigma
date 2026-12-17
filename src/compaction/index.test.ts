@@ -180,6 +180,39 @@ describe('maybeAutoCompact', () => {
     expect(archived).toHaveLength(1)
   })
 
+  it('配置 cwd 时归档带上工作目录,且支持函数形式取当前值', async () => {
+    const messages = [
+      plainUser('读取并总结文件'),
+    ]
+    for (let i = 0; i < 10; i++)
+      messages.push(...assistantToolPair(`t${i}`), plainUser(`继续第 ${i} 步`))
+    const session = makeSession(messages)
+    const tracker = new UsageTracker()
+    tracker.add({ inputTokens: 1000, outputTokens: 1 })
+
+    let capturedCwd: string | undefined
+    const spyMemory: MemoryStore = {
+      ...memory,
+      archive: async (input) => {
+        capturedCwd = input.cwd
+        return memory.archive(input)
+      },
+    }
+    await maybeAutoCompact(session, {
+      ...config,
+      memory: spyMemory,
+      cwd: () => '/tmp/当前组',
+    }, tracker)
+    expect(capturedCwd).toBe('/tmp/当前组')
+
+    // 字符串形式同样透传
+    const session2 = makeSession(messages)
+    const tracker2 = new UsageTracker()
+    tracker2.add({ inputTokens: 1000, outputTokens: 1 })
+    await maybeAutoCompact(session2, { ...config, memory: spyMemory, cwd: '/tmp/字符串组' }, tracker2)
+    expect(capturedCwd).toBe('/tmp/字符串组')
+  })
+
   it('归档失败则放弃压缩,上下文原样保留', async () => {
     const messages = Array.from({ length: 20 }, (_, i) => plainUser(`消息 ${i}`))
     const session = makeSession(messages)

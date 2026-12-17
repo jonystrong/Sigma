@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { sigma } from '../sigma'
+import { state } from '../store'
 
 interface PreviewWebview extends HTMLElement {
   src: string
@@ -41,7 +42,7 @@ function onFail(event: Event): void {
 async function load(): Promise<void> {
   message.value = ''
   try {
-    const result = await sigma().resolveBrowserPreview(input.value.trim() || undefined)
+    const result = await sigma().resolveBrowserPreview(input.value.trim() || undefined, state.snapshot?.sessionId)
     if (result.kind === 'folder') {
       src.value = ''
       message.value = `未找到可预览页面,工作目录: ${result.target}。可在上方输入 http(s) 地址。`
@@ -79,7 +80,7 @@ function reload(): void {
 async function openExternally(): Promise<void> {
   message.value = ''
   try {
-    const result = await sigma().openBrowserPreview(input.value.trim() || src.value || undefined)
+    const result = await sigma().openBrowserPreview(input.value.trim() || src.value || undefined, state.snapshot?.sessionId)
     message.value = result.kind === 'folder'
       ? `未找到可预览页面,已打开目录: ${result.target}`
       : `已在系统浏览器打开: ${result.target}`

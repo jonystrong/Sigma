@@ -22,13 +22,17 @@ export function createMemorySearchTool(store: MemoryStore): ToolSpec {
     }),
     requiredPermission: 'readonly',
     sensitivity: 'reversible',
-    async execute(input) {
+    async execute(input, ctx) {
       const hits = await store.search(input.query, {
         ...(input.limit != null
           ? { limit: input.limit }
           : {}),
         ...(input.sessionId
           ? { sessionId: input.sessionId }
+          : {}),
+        // 检索按当前会话工作目录隔离,避免串进其他工作组的历史记忆
+        ...(ctx.cwd
+          ? { cwd: ctx.cwd }
           : {}),
       })
       return {

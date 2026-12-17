@@ -60,6 +60,23 @@ async function makeEngine(script: MockTurn[], toolSpecs: ToolSpec[] = []) {
   }
 }
 
+async function makeEngineWithClient(client: ModelClient, cwd: string) {
+  const events: EngineEvent[] = []
+  const engine = await createAgentEngine({
+    cwd,
+    sessionsDir: cwd,
+    configPath: join(cwd, 'config.json'),
+    credentialsPath: join(cwd, 'credentials.json'),
+    modelClient: client,
+    toolSpecs: [],
+    deferredToolSpecs: [],
+  })
+  engine.onEvent((event) => {
+    events.push(event)
+  })
+  return { engine, events }
+}
+
 describe('agentEngine', () => {
   it('streams a text-only turn and persists the session', async () => {
     const { engine, events, dir } = await makeEngine([
@@ -495,6 +512,56 @@ describe('agentEngine', () => {
     await engine.resumeSession(firstId)
     expect(engine.cwd).toBe(dir)
     expect(engine.snapshot().cwd).toBe(dir)
+  })
+
+  it('不同工作组的会话各自持有 cwd/分支/系统提示词,互不串台', async () => {
+    // 捕获每次模型请求的 system,验证提示词里的目录与 git 快照属于会话自己的组
+    const systems: string[] = []
+    const capturingClient: ModelClient = {
+      async* stream(req) {
+        systems.push(req.system)
+        yield { type: 'text_delta', text: 'ok' }
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 10, outputTokens: 5 },
+        }
+        yield { type: 'message_stop' }
+      },
+    }
+    const dirA = await mkdtemp(join(tmpdir(), 'sigma-iso-A-'))
+    const dirB = await mkdtemp(join(tmpdir(), 'sigma-iso-B-'))
+    await writeFile(join(dirA, 'AGENTS.md'), '来自 A 组的专属指令')
+    await writeFile(join(dirB, 'AGENTS.md'), '来自 B 组的专属指令')
+    const { engine } = await makeEngineWithClient(capturingClient, dirA)
+
+    // A 组会话:提示词含 A 目录与 A 的指令文件
+    await engine.sendMessage('在 A 组提问')
+    const idA = engine.snapshot().sessionId
+    expect(systems[0]).toContain(dirA)
+    expect(systems[0]).toContain('来自 A 组的专属指令')
+    expect(systems[0]).not.toContain('来自 B 组的专属指令')
+
+    // 新建 B 组会话:提示词切到 B 目录与 B 的指令文件,不带 A 的
+    await engine.newSession(dirB)
+    const idB = engine.snapshot().sessionId
+    expect(idB).not.toBe(idA)
+    await engine.sendMessage('在 B 组提问')
+    expect(systems[1]).toContain(dirB)
+    expect(systems[1]).toContain('来自 B 组的专属指令')
+    expect(systems[1]).not.toContain('来自 A 组的专属指令')
+
+    // snapshot/cwdOf 按指定会话返回各自目录,而不是全局 currentCwd
+    expect(engine.snapshot(idA).cwd).toBe(dirA)
+    expect(engine.snapshot(idB).cwd).toBe(dirB)
+    expect(engine.cwdOf(idA)).toBe(dirA)
+    expect(engine.cwdOf(idB)).toBe(dirB)
+
+    // 切回 A 继续对话:它的 systemPrompt 仍是 A 的,不因曾去过 B 而串组
+    await engine.resumeSession(idA)
+    await engine.sendMessage('回到 A 组再问')
+    expect(systems[2]).toContain(dirA)
+    expect(systems[2]).toContain('来自 A 组的专属指令')
+    expect(systems[2]).not.toContain('来自 B 组的专属指令')
   })
 
   it('switching sessions does not abort the in-flight turn and keeps events scoped by session', async () => {

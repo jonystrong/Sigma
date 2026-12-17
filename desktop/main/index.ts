@@ -1,8 +1,31 @@
 // @env node
+import type { WebContents } from 'electron'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { createEngineHost } from './engine-host'
+
+// 开发态调试:F12 / Ctrl(⌘)+Shift+I 开关 DevTools。
+// preventDefault 会同时拦下默认菜单的同名快捷键,避免"开一次又关一次"。
+// 打包后不注册,终端用户无法打开控制台。
+function bindDevToolsShortcut(contents: WebContents, mode: 'detach' | 'right' | 'bottom' = 'detach'): void {
+  if (app.isPackaged)
+    return
+
+  contents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown')
+      return
+    const byF12 = input.key === 'F12'
+    const byChord = input.shift && (input.control || input.meta) && input.key.toLowerCase() === 'i'
+    if (!byF12 && !byChord)
+      return
+    event.preventDefault()
+    if (contents.isDevToolsOpened())
+      contents.closeDevTools()
+    else
+      contents.openDevTools({ mode })
+  })
+}
 
 function iconPath(): string {
   // 开发态用源码里的图;打包后图标由 electron-builder 复制到 resources/icon.png
@@ -33,6 +56,7 @@ async function createWindow(): Promise<void> {
   })
 
   host.attach(win.webContents)
+  bindDevToolsShortcut(win.webContents)
 
   // Markdown 链接安全策略:窗口内不打开新窗口、不导航;http(s) 一律交给系统浏览器
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -47,6 +71,8 @@ async function createWindow(): Promise<void> {
 
   // 内嵌预览里的新窗口交给系统浏览器,并阻止预览页跳到非网页协议
   win.webContents.on('did-attach-webview', (_event, webContents) => {
+    // 预览页是独立的 webContents,有自己的控制台,同样支持 F12
+    bindDevToolsShortcut(webContents, 'bottom')
     webContents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url))
         void shell.openExternal(url)
@@ -102,6 +128,10 @@ async function createWindow(): Promise<void> {
 
   if (process.env.ELECTRON_RENDERER_URL) {
     void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+    // 本地开发:启动即弹出一个独立的控制台窗口,不挤占主界面布局。
+    // 不想每次都弹,设 SIGMA_DEVTOOLS=0 即可
+    if (process.env.SIGMA_DEVTOOLS !== '0')
+      win.webContents.openDevTools({ mode: 'detach' })
   }
   else {
     void win.loadFile(join(import.meta.dirname, '../renderer/index.html'))

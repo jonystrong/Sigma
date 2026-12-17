@@ -4,7 +4,7 @@ import type { ArchiveInput, MemoryHit, MemorySegment, MemoryStore } from './type
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { atomicWriteFile } from '../fs/atomic'
 
 /**
@@ -113,6 +113,11 @@ export class FileMemoryStore implements MemoryStore {
     const segment: MemorySegment = {
       id,
       sessionId: input.sessionId,
+      ...(input.cwd
+        ? {
+            cwd: resolve(input.cwd),
+          }
+        : {}),
       seq,
       from: input.from,
       to: input.to,
@@ -152,12 +157,19 @@ export class FileMemoryStore implements MemoryStore {
     return summaryPath
   }
 
-  async search(query: string, options: { limit?: number, sessionId?: string } = {}): Promise<MemoryHit[]> {
+  async search(query: string, options: { limit?: number, sessionId?: string, cwd?: string } = {}): Promise<MemoryHit[]> {
     const limit = options.limit ?? 5
     const needle = query.trim().toLowerCase()
     if (!needle)
       return []
-    const segments = (await this.index()).filter(s => !options.sessionId || s.sessionId === options.sessionId)
+    const segments = (await this.index()).filter((s) => {
+      if (options.sessionId && s.sessionId !== options.sessionId)
+        return false
+      // 工作组隔离:带 cwd 的段只在同组可见;无 cwd 的旧段保持全局可见(向后兼容)
+      if (options.cwd && s.cwd && resolve(s.cwd) !== resolve(options.cwd))
+        return false
+      return true
+    })
     const hits: MemoryHit[] = []
     for (const segment of segments) {
       let text: string

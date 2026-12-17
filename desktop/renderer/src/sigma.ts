@@ -152,11 +152,11 @@ export interface SigmaBridge {
   getGroupMeta: () => Promise<GroupMetaMap>
   setGroupMeta: (cwd: string, meta: GroupMeta | null) => Promise<GroupMetaMap>
   openPath: (path: string) => Promise<void>
-  listWorkspaceFiles: () => Promise<WorkspaceTree>
-  readWorkspaceFile: (path: string) => Promise<WorkspaceFileContent>
-  openWorkspaceTerminal: () => Promise<void>
-  openBrowserPreview: (url?: string) => Promise<PreviewOpenResult>
-  resolveBrowserPreview: (url?: string) => Promise<PreviewOpenResult>
+  listWorkspaceFiles: (sessionId?: string) => Promise<WorkspaceTree>
+  readWorkspaceFile: (path: string, sessionId?: string) => Promise<WorkspaceFileContent>
+  openWorkspaceTerminal: (sessionId?: string) => Promise<void>
+  openBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>
+  resolveBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>
   getModels: () => Promise<ModelListInfo>
   addModel: (id: string) => Promise<void>
   removeModel: (id: string) => Promise<void>

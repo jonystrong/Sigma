@@ -498,6 +498,23 @@ export function toggleToolbarFullscreen(): void {
 
 let toolbarTabSeq = 1
 
+/** 右侧工具栏最多同时打开的标签数,超出后销毁最早打开的 */
+const MAX_TOOLBAR_TABS = 2
+
+/**
+ * 标签数量封顶:从最早打开的标签开始销毁,直到不超过上限。
+ * 永远保留当前激活的标签(新建的标签就是激活项,不会被误删)。
+ * 三处新建标签(newToolbarTab/openToolbarFile/showToolbarDiff)统一走这里。
+ */
+function enforceToolbarTabLimit(): void {
+  while (state.toolbarTabs.length > MAX_TOOLBAR_TABS) {
+    const index = state.toolbarTabs.findIndex(tab => tab.id !== state.toolbarActiveTabId)
+    if (index < 0)
+      break
+    state.toolbarTabs.splice(index, 1)
+  }
+}
+
 /** 当前激活的工具栏标签(激活 id 失效时回退第一个) */
 export const toolbarActiveTab = computed<ToolTab | undefined>(
   () => state.toolbarTabs.find(tab => tab.id === state.toolbarActiveTabId) ?? state.toolbarTabs[0],
@@ -512,6 +529,7 @@ export function newToolbarTab(): void {
   const id = `tab-${++toolbarTabSeq}`
   state.toolbarTabs.push({ id, label: `新标签页`, kind: 'home' })
   state.toolbarActiveTabId = id
+  enforceToolbarTabLimit()
 }
 
 export function setToolbarActiveTab(id: string): void {
@@ -558,6 +576,7 @@ export function openToolbarFile(path: string): void {
     path,
   })
   state.toolbarActiveTabId = id
+  enforceToolbarTabLimit()
 }
 
 /** 在新标签中打开指定变更的 diff;同一变更已打开时直接激活那个标签 */
@@ -578,6 +597,7 @@ export function showToolbarDiff(changeId: string): void {
     changeId,
   })
   state.toolbarActiveTabId = id
+  enforceToolbarTabLimit()
 }
 
 /** 清空当前会话的持久化变更记录(引擎侧同步删除存盘文件) */

@@ -256,6 +256,7 @@ async function main(): Promise<void> {
       maxInputTokens: DEFAULT_MAX_INPUT_TOKENS,
       summarizer: new ModelSummarizer(() => clientRef.current, () => deps.modelId),
       memory,
+      cwd: () => context.cwd,
     },
   }
 

@@ -33,17 +33,24 @@ let loadSeq = 0
 
 function toNodes(entries: WorkspaceEntry[]): TreeNode[] {
   return entries.map((entry) => {
+    const isFolder = entry.kind === 'directory'
     const node: TreeNode = {
       id: nextId++,
       name: entry.name,
       path: entry.path,
-      isFolder: entry.kind === 'directory',
+      isFolder,
       ...(entry.size != null
         ? { size: entry.size }
         : {}),
     }
-    if (entry.children?.length)
-      node.children = toNodes(entry.children)
+    // 关键:vue3-file-tree 的 H() 对所有 folder 无条件递归 children,
+    // children 非数组会在库内 `for...of n` 抛 "n is not iterable"。
+    // 空目录也要给空数组,绝不能留 undefined。
+    if (isFolder) {
+      node.children = entry.children?.length
+        ? toNodes(entry.children)
+        : []
+    }
     return node
   })
 }
@@ -78,7 +85,8 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const data = await sigma().listWorkspaceFiles()
+    // 传当前会话 id:右侧文件树跟随该会话所属目录,多组并发时不串台
+    const data = await sigma().listWorkspaceFiles(state.snapshot?.sessionId)
     if (seq !== loadSeq)
       return
     tree.value = data
@@ -111,9 +119,9 @@ onMounted(() => {
   void load()
 })
 
-// 切换组/会话后工作目录变化:文件夹标签立即重扫新目录并清空旧筛选词
-watch(() => state.snapshot?.cwd, (cwd, previous) => {
-  if (!cwd || cwd === previous)
+// 切换组/会话后重扫:监听会话 id 与目录两者,因为不同会话可能同目录、同目录也需刷新
+watch(() => [state.snapshot?.sessionId, state.snapshot?.cwd] as const, ([id, cwd], [prevId, prevCwd]) => {
+  if ((!cwd && !id) || (id === prevId && cwd === prevCwd))
     return
   query.value = ''
   void load()

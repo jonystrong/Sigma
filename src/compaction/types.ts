@@ -19,4 +19,9 @@ export interface CompactionConfig {
    * 记忆库。R2 归档优先:没有记忆库就不压缩(宁可不压,不能销毁原文)。
    */
   memory?: MemoryStore
+  /**
+   * 会话当前工作目录:归档时写入,供 memory_search 按工作组隔离。
+   * 支持函数以便工作目录切换后仍取到当前值。
+   */
+  cwd?: string | (() => string)
 }

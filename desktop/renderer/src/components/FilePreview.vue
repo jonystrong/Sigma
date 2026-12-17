@@ -3,6 +3,7 @@ import type { WorkspaceFileContent } from '../sigma'
 import { computed, onMounted, ref, watch } from 'vue'
 import { highlightCode } from '../markdown'
 import { sigma } from '../sigma'
+import { state } from '../store'
 import { languageFromPath } from '../toolbar-utils'
 
 const props = defineProps<{ path: string }>()
@@ -18,7 +19,7 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    file.value = await sigma().readWorkspaceFile(props.path)
+    file.value = await sigma().readWorkspaceFile(props.path, state.snapshot?.sessionId)
   }
   catch (err) {
     error.value = err instanceof Error

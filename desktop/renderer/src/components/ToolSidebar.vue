@@ -40,7 +40,7 @@ async function onAction(action: ToolAction): Promise<void> {
   else if (action === 'terminal') {
     state.toolbarTerminalMessage = ''
     try {
-      await sigma().openWorkspaceTerminal()
+      await sigma().openWorkspaceTerminal(state.snapshot?.sessionId)
     }
     catch (err) {
       state.toolbarTerminalMessage = err instanceof Error

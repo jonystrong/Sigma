@@ -105,9 +105,9 @@ async function scanWorkspace(
         name: item.name,
         path: full,
         kind: 'directory',
-        ...(children.length > 0
-          ? { children }
-          : {}),
+        // vue3-file-tree 对所有 folder 无条件递归 children,空数组也必须是数组,
+        // 否则 undefined 会在库内 `for...of` 触发 "n is not iterable"
+        children,
       })
     }
     else if (item.isFile()) {
@@ -250,9 +250,12 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
     engine.saveAttachment(input))
   ipcMain.handle('sigma:remove-attachment', (_event, path: string) => engine.removeAttachment(path))
 
-  // 右侧工具栏:列出当前工作目录的文件树(跳过依赖/构建目录并限制节点数)
-  ipcMain.handle('sigma:list-workspace-files', async () => {
-    const root = resolve(engine.cwd)
+  // 右侧工具栏:列出会话所属工作目录的文件树(跳过依赖/构建目录并限制节点数)
+  // 传 sessionId 则按该会话的目录,避免多组并发时串到全局当前目录
+  ipcMain.handle('sigma:list-workspace-files', async (_event, sessionId?: string) => {
+    const root = resolve(sessionId
+      ? engine.cwdOf(sessionId)
+      : engine.cwd)
     const counter = { value: 0, truncated: false }
     return {
       root,
@@ -263,8 +266,10 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
   })
 
   // 文件预览:限制在工作区内;二进制与超大文件只给提示,不把乱码塞进 UI
-  ipcMain.handle('sigma:read-workspace-file', async (_event, requested: string) => {
-    const target = insideWorkspace(engine.cwd, requested)
+  ipcMain.handle('sigma:read-workspace-file', async (_event, requested: string, sessionId?: string) => {
+    const target = insideWorkspace(sessionId
+      ? engine.cwdOf(sessionId)
+      : engine.cwd, requested)
     const info = await stat(target).catch(() => null)
     if (!info || info.isDirectory())
       throw new Error(`不是可预览的文件: ${requested}`)
@@ -299,8 +304,10 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
   })
 
   // 一键打开当前目录的终端;优先系统终端,失败则退回资源管理器
-  ipcMain.handle('sigma:open-workspace-terminal', async () => {
-    const cwd = resolve(engine.cwd)
+  ipcMain.handle('sigma:open-workspace-terminal', async (_event, sessionId?: string) => {
+    const cwd = resolve(sessionId
+      ? engine.cwdOf(sessionId)
+      : engine.cwd)
     const fallback = (): void => {
       void shell.openPath(cwd)
     }
@@ -341,8 +348,10 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
 
   // 预览地址解析:显式 URL > 工作区 index.html > 开发服务器端口 > 目录兜底。
   // 内嵌预览只取地址,不主动打开外部程序;系统浏览器按钮才调用 open-browser-preview。
-  const resolvePreviewTarget = async (url?: string): Promise<{ kind: 'url' | 'file' | 'folder', target: string }> => {
-    const cwd = resolve(engine.cwd)
+  const resolvePreviewTarget = async (url?: string, sessionId?: string): Promise<{ kind: 'url' | 'file' | 'folder', target: string }> => {
+    const cwd = resolve(sessionId
+      ? engine.cwdOf(sessionId)
+      : engine.cwd)
     if (url && /^https?:\/\//i.test(url))
       return { kind: 'url', target: url }
     for (const candidate of [
@@ -369,10 +378,10 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
     return { kind: 'folder', target: cwd }
   }
 
-  ipcMain.handle('sigma:resolve-browser-preview', (_event, url?: string) => resolvePreviewTarget(url))
+  ipcMain.handle('sigma:resolve-browser-preview', (_event, url?: string, sessionId?: string) => resolvePreviewTarget(url, sessionId))
 
-  ipcMain.handle('sigma:open-browser-preview', async (_event, url?: string) => {
-    const result = await resolvePreviewTarget(url)
+  ipcMain.handle('sigma:open-browser-preview', async (_event, url?: string, sessionId?: string) => {
+    const result = await resolvePreviewTarget(url, sessionId)
     if (result.kind === 'folder')
       await shell.openPath(result.target)
     else

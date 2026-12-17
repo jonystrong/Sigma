@@ -45,8 +45,14 @@ export async function maybeAutoCompact(
   // 1. 归档(失败即放弃,不吞异常语义:返回值 false 表示"本轮没压")
   let segment: MemorySegment
   try {
+    const cwd = typeof config.cwd === 'function'
+      ? config.cwd()
+      : config.cwd
     segment = await config.memory.archive({
       sessionId: session.id,
+      ...(cwd
+        ? { cwd }
+        : {}),
       messages: session.messages,
       from: 0,
       to: boundary,
