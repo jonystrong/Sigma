@@ -1149,6 +1149,12 @@ function handleEvent(event: EngineEvent): void {
         state.verdict = event.verdict
       break
     }
+    case 'escalate': {
+      // 模型确认不了:进通知流,当前会话里必须看得见
+      const count = event.verdict.missing.length + event.verdict.deviations.length + event.verdict.unverified.length
+      pushNotice('warn', `有 ${count} 条结论模型无法自行确认,已标在步骤面板,请你判断`)
+      break
+    }
   }
 }
 

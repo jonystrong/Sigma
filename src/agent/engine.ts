@@ -834,6 +834,9 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
       },
       onVerdict: (verdict) => {
         emit({ type: 'turn-verdict', sessionId: session.id, verdict })
+        // 有缺项/偏差/未验证就升级:模型不许自己打勾,结论交给用户
+        if (verdict.escalated)
+          emit({ type: 'escalate', sessionId: session.id, verdict })
       },
     })
     context.plan = pipeline
@@ -1423,6 +1426,10 @@ export async function createAgentEngine(options: AgentEngineOptions = {}): Promi
         },
         persistModel: async (id) => {
           await saveConfig({ ...config, model: id }, configPath)
+        },
+        continueTurn: async () => {
+          // 桌面端续跑走 UI 按钮(sigma:resume-checkpoint),命令只做提示
+          emit({ type: 'notice', text: '请点步骤面板上的「继续执行」从断点续跑', level: 'info' })
         },
         persistModelList: async (models) => {
           await saveConfig({ ...config, models }, configPath)

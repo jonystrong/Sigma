@@ -94,6 +94,8 @@ export type EngineEvent
     | { type: 'pipeline', sessionId: string, plan: import('../pipeline/types').TurnPlan }
     /** 诉求比对结论:缺什么/偏差什么/未验证什么;escalated 时必须由用户拍板 */
     | { type: 'turn-verdict', sessionId: string, verdict: import('../pipeline/types').TurnVerdict }
+    /** 强制升级:模型自己确认不了,结论只能由用户判断,界面必须显式提示 */
+    | { type: 'escalate', sessionId: string, verdict: import('../pipeline/types').TurnVerdict }
     /** 当前查看的会话发生切换(渲染层据此切换显示视图,不影响后台会话运行) */
     | { type: 'focus-changed', sessionId: string }
     /** 并行会话的 busy 状态汇总发生变化(侧栏运行标记/并发上限提示用) */

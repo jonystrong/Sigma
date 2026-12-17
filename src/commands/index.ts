@@ -31,6 +31,8 @@ export interface CommandContext {
    * 命令层不得直接改 deps.permissions.mode:受控边界只开在 UI 上。
    */
   requestAutoMode: () => Promise<void>
+  /** 从断点继续被暂停的回合;传 discard 则放弃断点 */
+  continueTurn: (args?: string[]) => Promise<void>
 }
 
 export interface CommandSpec {
@@ -116,12 +118,12 @@ async function switchModel(ctx: CommandContext, switchTo: string): Promise<void>
 const HELP_OPERATIONS = [
   '操作:',
   '  回车               发送输入,开始一个回合',
-  '  Ctrl-C(回合进行中) 中断当前回合,半截回复按契约丢弃',
+  '  Ctrl-C(回合进行中) 暂停当前回合:断点与半截计划落盘,/continue 可接着跑',
   '  Ctrl-C(空闲时)     退出 Sigma',
   '',
   '权限:默认 workspaceWrite;bash 等危险操作会先询问 y/N,拒绝后模型会收到错误结果并自行改道。',
   '工具行:· 名称 输入 表示调用开始,✓/✗ 表示结果(含耗时)。',
-  '会话:每回合自动保存到 ~/.sigma/sessions/;/resume 可恢复(消息与用量一并恢复)。',
+  '会话:每回合自动保存到 ~/.sigma/sessions/;/resume 可恢复(消息与用量一并恢复);断点见 /continue。',
 ].join('\n')
 
 export const COMMANDS: CommandSpec[] = [
@@ -164,6 +166,15 @@ export const COMMANDS: CommandSpec[] = [
     description: '列出历史会话并选择一个恢复(消息与用量一并恢复)',
     run: async (ctx) => {
       await ctx.resume()
+    },
+  },
+  {
+    name: 'continue',
+    aliases: ['cont'],
+    description: '从断点继续被暂停的回合(/continue discard 放弃断点)',
+    usage: '/continue [discard]',
+    run: async (ctx, args) => {
+      await ctx.continueTurn(args)
     },
   },
   {

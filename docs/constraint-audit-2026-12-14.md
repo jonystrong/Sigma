@@ -156,3 +156,13 @@ G4 落地:四条约束里剩下的"编辑前找可复用 / 编辑后校验 / 收
 - **反幻觉阶梯收口**:一级 `memory_search`/`memory_read`(G2)→ 二级 `find_capability` 复用 → 三级 `verify_step`/`verify_turn` 强制给证据 → 四级 `escalated` 交用户拍板。`escalate` 尚未做成独立事件,暂由 `verdict.escalated` 承载。
 - 测试:新增 `verify.test.ts`(10 例)、`capability.test.ts`(5 例),`controller.test.ts` 补"未校验不许标 done"与"挂起接回"2 例;全量 306 例中 304 通过,2 例为本机缺 bash 的既有环境性失败。`typecheck` / `typecheck:desktop` / `lint` / `knip` 全绿。
 - 落点表见 skill §14。
+
+## 实施进展(v7,2026-12-17,`iteration` 分支)
+
+G4 之后三条增量落地,治理层收口:四条约束在**终端与桌面两个宿主**上都成立。skill 升至 v7。
+
+- **C4 补齐终端(此前的最大限定)**:`src/cli/main.tsx` 接整套流水线:`FileCheckpointStore(~/.sigma/checkpoints)`、`TurnController`(阶段变化打一行 `[流水线]`、结论逐条打印)、`FileTraceSink(~/.sigma/traces)`、`deps.lifecycle.shouldPause/onIteration`、`context.plan = pipeline`,并注册 `plan_write`/`verify_step`/`verify_turn`(此前只注册 `locate_path`/`find_capability`)。Ctrl-C 语义从"丢弃半截回复"改为"暂停":`onAbort` 先 `pipeline.requestPause('pause')` 再 `abort()`,`interrupted` 时 `settlePause()`(步骤置 `waiting-user` + 断点按当前消息长度落盘)。新增 `/continue`(别名 `/cont`):`load` → `checkResume(checkpoint, null, messages.length)` → `restore` → `continueTurn`(复用同一主循环,已完成步骤不重跑);`/continue discard` 清断点与暂停标记。桌面侧 `CommandContext.continueTurn` 只提示"点步骤面板继续执行",真续跑仍走 IPC。
+- **反幻觉阶梯第 5 级可落地**:`EngineEvent` 新增独立 `{type:'escalate', sessionId, verdict}`,engine 在 `onVerdict` 里遇 `escalated` 同时发 `turn-verdict` 与 `escalate`;渲染层把 `escalate` 推进通知流("有 N 条结论模型无法自行确认,请你判断")。"仍有幻觉交用户"不再只是一条提示词。
+- **C3 能力证据自动回填**:`find_capability` 命中 top1 就把 `reused`(`skill:`/`tool:`/`mcp:` 前缀)与 `evidence`(`find_capability:name(score)`)写进目标步骤,输出带 `recordedOn`。目标步骤选择顺序 `currentStepId` → `running` → `pending`,空计划或无命中一律不写(不造假证据)。
+- 测试:新增 `src/tools/find-capability.test.ts`(2 例:命中自动回填、空命中不写假证据)、`commands/index.test.ts` 补 `/continue` 与 `/cont` 透传 1 例;全量 309 例中 307 通过,2 例为本机缺 bash 的既有环境性失败,无新增失败。`typecheck` / `typecheck:desktop` / `lint` / `knip` 全绿。
+- 剩余可议项(未做,非阻断):能力探测不含外部 CLI(`which`);语法层仍只判 JSON/JS/shell,TS/Vue 回 `unavailable` 并要求模型跑项目命令。

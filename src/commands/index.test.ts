@@ -39,6 +39,7 @@ function stubContext(overrides: Partial<CommandContext> = {}): CommandContext {
     persistModelList: async () => {},
     modelCandidates: ['glm-5.3-flash', 'claude-opus-5-5'],
     requestAutoMode: async () => {},
+    continueTurn: async () => {},
     ...overrides,
   }
 }
@@ -149,5 +150,23 @@ describe('commandTable', () => {
 
     await permissions?.run(ctx, ['nonsense'])
     expect(ctx.deps.permissions.mode).toBe('readonly')
+  })
+
+  it('/continue hands args to the host so it can resume or discard the checkpoint', async () => {
+    const seen: Array<string[] | undefined> = []
+    const ctx = stubContext({
+      continueTurn: async (args) => {
+        seen.push(args)
+      },
+    })
+    const cont = findCommand('continue')
+
+    expect(cont).toBe(findCommand('cont'))
+    await cont?.run(ctx, [])
+    await cont?.run(ctx, ['discard'])
+    expect(seen).toEqual([
+      [],
+      ['discard'],
+    ])
   })
 })
