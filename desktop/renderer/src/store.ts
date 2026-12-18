@@ -3,6 +3,7 @@ import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, Ch
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
+import { artifactKindOf } from './toolbar-utils'
 
 interface Notice {
   level: 'info' | 'warn' | 'error'
@@ -10,7 +11,7 @@ interface Notice {
 }
 
 /** 右侧工具栏标签类型 */
-export type ToolTabKind = 'home' | 'browser' | 'files' | 'changes' | 'diff' | 'file'
+export type ToolTabKind = 'home' | 'browser' | 'files' | 'changes' | 'diff' | 'file' | 'artifacts'
 
 /** 右侧工具栏标签;状态放全局,折叠工具栏/切换会话都保留 */
 export interface ToolTab {
@@ -584,6 +585,32 @@ export function openToolbarFile(path: string): void {
   })
   state.toolbarActiveTabId = id
   enforceToolbarTabLimit()
+}
+
+/** 在新标签中用内置浏览器打开本地页面;同一页面已打开时直接激活那个标签 */
+function openToolbarPage(path: string): void {
+  const existing = state.toolbarTabs.find(tab => tab.kind === 'browser' && tab.path === path)
+  if (existing) {
+    state.toolbarActiveTabId = existing.id
+    return
+  }
+  const id = `tab-${++toolbarTabSeq}`
+  state.toolbarTabs.push({
+    id,
+    label: toolTabBasename(path) || path,
+    kind: 'browser',
+    path,
+  })
+  state.toolbarActiveTabId = id
+  enforceToolbarTabLimit()
+}
+
+/** 打开会话产物:页面走内置浏览器,图片/视频/代码走文件预览 */
+export function openToolbarArtifact(path: string): void {
+  if (artifactKindOf(path) === 'page')
+    openToolbarPage(path)
+  else
+    openToolbarFile(path)
 }
 
 /** 在新标签中打开指定变更的 diff;同一变更已打开时直接激活那个标签 */

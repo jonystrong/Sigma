@@ -1,5 +1,5 @@
 <script setup lang="ts">
-export type ToolAction = 'browser' | 'files' | 'changes' | 'terminal'
+export type ToolAction = 'browser' | 'files' | 'artifacts' | 'changes' | 'terminal'
 
 defineEmits<{
   (e: 'action', action: ToolAction): void
@@ -21,6 +21,14 @@ defineEmits<{
       </svg>
       <span>查看文件夹</span>
     </button>
+    <button class="action" @click="$emit('action', 'artifacts')">
+      <svg viewBox="0 0 20 20" aria-hidden="true">
+        <path d="M3 6.5 10 3l7 3.5v7L10 17l-7-3.5Z" />
+        <path d="m3 6.5 7 3.5 7-3.5M10 10v7" />
+      </svg>
+      <span>查看产物</span>
+    </button>
+
     <button class="action" @click="$emit('action', 'changes')">
       <svg viewBox="0 0 20 20" aria-hidden="true">
         <rect x="3" y="3" width="14" height="14" rx="3" />

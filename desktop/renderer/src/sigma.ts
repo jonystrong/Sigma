@@ -100,6 +100,15 @@ export interface WorkspaceFileContent {
   isBinary: boolean
 }
 
+/** 工作区媒体预览结果:图片/视频以 data URL 返回;格式不支持或超出大小上限时抛错 */
+export interface WorkspaceMediaContent {
+  path: string
+  name: string
+  mime: string
+  size: number
+  dataUrl: string
+}
+
 /** 打开浏览器预览的结果:URL / 本地 index.html / 兜底打开目录 */
 interface PreviewOpenResult {
   kind: 'url' | 'file' | 'folder'
@@ -156,6 +165,7 @@ export interface SigmaBridge {
   openPath: (path: string) => Promise<void>
   listWorkspaceFiles: (sessionId?: string) => Promise<WorkspaceTree>
   readWorkspaceFile: (path: string, sessionId?: string) => Promise<WorkspaceFileContent>
+  readWorkspaceMedia: (path: string, sessionId?: string) => Promise<WorkspaceMediaContent>
   openWorkspaceTerminal: (sessionId?: string) => Promise<void>
   openBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>
   resolveBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>

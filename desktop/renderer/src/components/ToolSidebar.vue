@@ -15,6 +15,7 @@ import {
   toggleToolbarFullscreen,
   toolbarActiveTab,
 } from '../store'
+import ArtifactsList from './ArtifactsList.vue'
 import BrowserPreview from './BrowserPreview.vue'
 import ChangeDiff from './ChangeDiff.vue'
 import ChangeList from './ChangeList.vue'
@@ -33,6 +34,9 @@ async function onAction(action: ToolAction): Promise<void> {
   }
   else if (action === 'files') {
     showInToolbarTab('files', '文件夹')
+  }
+  else if (action === 'artifacts') {
+    showInToolbarTab('artifacts', '产物')
   }
   else if (action === 'changes') {
     showInToolbarTab('changes', '变更')
@@ -167,7 +171,13 @@ onBeforeUnmount(() => {
       <ChangeDiff v-else-if="toolbarActiveTab?.kind === 'diff' && toolbarActiveTab.changeId" :change-id="toolbarActiveTab.changeId" />
       <WorkspaceFiles v-else-if="toolbarActiveTab?.kind === 'files'" @open-file="openToolbarFile" />
       <FilePreview v-else-if="toolbarActiveTab?.kind === 'file' && toolbarActiveTab.path" :path="toolbarActiveTab.path" />
-      <BrowserPreview v-else-if="toolbarActiveTab?.kind === 'browser'" />
+      <ArtifactsList v-else-if="toolbarActiveTab?.kind === 'artifacts'" />
+      <!-- :key 让浏览器标签互不串台:产物打开的页面标签与手输地址标签各自独立挂载 -->
+      <BrowserPreview
+        v-else-if="toolbarActiveTab?.kind === 'browser'"
+        :key="toolbarActiveTab.id"
+        :initial-target="toolbarActiveTab.path"
+      />
     </div>
   </aside>
 </template>

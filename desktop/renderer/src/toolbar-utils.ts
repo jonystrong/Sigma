@@ -25,6 +25,60 @@ export function unifiedPatch(change: FileChange): string {
   return createPatch(name, change.before, change.after, `a/${name}`, `b/${name}`, { context: 3 })
 }
 
+/** 产物分类:页面 / 图片 / 视频 / 其余按代码处理 */
+export type ArtifactKind = 'page' | 'image' | 'video' | 'code'
+
+const PAGE_EXTENSION: Record<string, true> = { html: true, htm: true }
+
+const IMAGE_EXTENSION: Record<string, true> = {
+  png: true,
+  jpg: true,
+  jpeg: true,
+  gif: true,
+  webp: true,
+  svg: true,
+  ico: true,
+  bmp: true,
+  avif: true,
+}
+
+/** 只收录 Chromium <video> 能直接解码的容器;avi/mkv 等不可解码格式如实归入代码/二进制提示 */
+const VIDEO_EXTENSION: Record<string, true> = {
+  mp4: true,
+  webm: true,
+  mov: true,
+  m4v: true,
+}
+
+function extOf(path: string): string {
+  const dot = path.lastIndexOf('.')
+  return dot < 0
+    ? ''
+    : path.slice(dot + 1).toLowerCase()
+}
+
+/** 会话产物按扩展名归类:页面走内置浏览器,图片/视频走媒体预览,其余按代码文本预览 */
+export function artifactKindOf(path: string): ArtifactKind {
+  const ext = extOf(path)
+  if (PAGE_EXTENSION[ext])
+    return 'page'
+  if (IMAGE_EXTENSION[ext])
+    return 'image'
+  if (VIDEO_EXTENSION[ext])
+    return 'video'
+  return 'code'
+}
+
+/** 媒体预览分类:图片 / 视频;非媒体返回 null(走文本预览) */
+export function mediaKindOf(path: string): 'image' | 'video' | null {
+  const ext = extOf(path)
+  if (IMAGE_EXTENSION[ext])
+    return 'image'
+  return VIDEO_EXTENSION[ext]
+    ? 'video'
+    : null
+}
+
 /** 按扩展名给 vue-diff-next / highlight.js 传语言名;未知语言按纯文本处理 */
 export function languageFromPath(path: string): string {
   const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()

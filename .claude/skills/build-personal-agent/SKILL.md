@@ -764,6 +764,8 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-18 | 产物预览(v3 工具面增补):会话内工具写入的文件(变更记录按 path 聚合)按扩展名归类 页面/图片/视频/代码,右侧工具栏新增「产物」标签页(类型筛选 + 一键预览);html 经 `resolvePreviewTarget` 指定本地页面(工作区校验 + 存在性检查)走内置 webview,图片/视频走 `sigma:read-workspace-media`(data URL,扩展名白名单 + 64MB 上限),其余走文本预览;不可解码容器(mkv/avi)不进 `<video>`,如实归入代码/二进制提示 | 用户要求"对话生成的最终产物可直接在右侧工具栏打开预览";产物数据源复用变更追踪(单一来源),宿主能力仍只由用户点击触发(铁律 17)
+
 - 2026-12-17 | v7 增量:`src/cli/main.tsx` 接整套流水线(`FileCheckpointStore`/`TurnController`/`FileTraceSink`/`deps.lifecycle`/`context.plan`,注册 `plan_write`/`verify_step`/`verify_turn`),新增 `/continue`(别名 `/cont`)、暂停由 `onAbort` 先 `requestPause` 再 `abort`、续跑前跑 `checkResume`;`EngineEvent` 新增独立 `escalate`;`find_capability` 命中即回填步骤 `reused`/`evidence` | §14 挂着的三条"尚未实现"是约束 1/2/3 的最后一公里:终端没有续跑入口,约束 2 的"可中断可续"只在桌面成立;升级只靠字段,用户看不到
 - 2026-12-17 | 终端暂停文案定为"已暂停:断点与计划已保存,输入 /continue 接着跑(/continue discard 放弃)",`/continue discard` 同时清断点与暂停标记 | 终端没有步骤面板,提示必须自带下一步动作;`discard` 与引擎 `abort('discard')` 语义对齐
 - 2026-12-17 | 桌面侧 `CommandContext.continueTurn` 不做真续跑,只回"请点步骤面板上的「继续执行」" | 桌面续跑走 IPC(`sigma:resume-checkpoint`)而不是斜杠命令,命令里假装续跑会和 UI 状态打架

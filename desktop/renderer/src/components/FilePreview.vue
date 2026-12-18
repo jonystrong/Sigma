@@ -1,16 +1,18 @@
 <script setup lang="ts">
-import type { WorkspaceFileContent } from '../sigma'
+import type { WorkspaceFileContent, WorkspaceMediaContent } from '../sigma'
 import { computed, onMounted, ref, watch } from 'vue'
 import { highlightCode } from '../markdown'
 import { sigma } from '../sigma'
 import { state } from '../store'
-import { languageFromPath } from '../toolbar-utils'
+import { formatBytes, languageFromPath, mediaKindOf } from '../toolbar-utils'
 
 const props = defineProps<{ path: string }>()
 
 const loading = ref(true)
 const error = ref('')
 const file = ref<WorkspaceFileContent | null>(null)
+const media = ref<WorkspaceMediaContent | null>(null)
+const mediaKind = ref<'image' | 'video'>('image')
 
 const lines = computed(() => (file.value?.content ?? '').split('\n'))
 const language = computed(() => languageFromPath(props.path))
@@ -18,8 +20,18 @@ const language = computed(() => languageFromPath(props.path))
 async function load(): Promise<void> {
   loading.value = true
   error.value = ''
+  file.value = null
+  media.value = null
   try {
-    file.value = await sigma().readWorkspaceFile(props.path, state.snapshot?.sessionId)
+    // 产物按扩展名路由:图片/视频走媒体 data URL,其余按文本读(二进制只给提示)
+    const kind = mediaKindOf(props.path)
+    if (kind) {
+      mediaKind.value = kind
+      media.value = await sigma().readWorkspaceMedia(props.path, state.snapshot?.sessionId)
+    }
+    else {
+      file.value = await sigma().readWorkspaceFile(props.path, state.snapshot?.sessionId)
+    }
   }
   catch (err) {
     error.value = err instanceof Error
@@ -67,6 +79,13 @@ onMounted(() => {
     <div v-else-if="error" class="hint error">
       {{ error }}
     </div>
+    <template v-else-if="media">
+      <img v-if="mediaKind === 'image'" class="media" :src="media.dataUrl" :alt="media.name">
+      <video v-else class="media" :src="media.dataUrl" controls />
+      <div class="media-meta">
+        {{ media.mime }} · {{ formatBytes(media.size) }}
+      </div>
+    </template>
     <template v-else-if="file">
       <div v-if="file.truncated" class="hint warn">
         文件较大,仅显示前 200000 字符
@@ -205,5 +224,23 @@ onMounted(() => {
 .binary-note {
   padding: 16px;
   color: var(--dim);
+}
+
+/* 媒体产物:自适应容器,视频/图片超限等比缩放 */
+.media {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100% - 28px);
+  margin: 8px auto 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.media-meta {
+  margin-top: 6px;
+  color: var(--dim);
+  font-size: 11px;
+  text-align: center;
 }
 </style>

@@ -47,6 +47,7 @@ const bridge = {
   openPath: (path: string): Promise<void> => ipcRenderer.invoke('sigma:open-path', path),
   listWorkspaceFiles: (sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:list-workspace-files', sessionId),
   readWorkspaceFile: (path: string, sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:read-workspace-file', path, sessionId),
+  readWorkspaceMedia: (path: string, sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:read-workspace-media', path, sessionId),
   openWorkspaceTerminal: (sessionId?: string): Promise<void> => ipcRenderer.invoke('sigma:open-workspace-terminal', sessionId),
   openBrowserPreview: (url?: string, sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:open-browser-preview', url, sessionId),
   resolveBrowserPreview: (url?: string, sessionId?: string): Promise<unknown> => ipcRenderer.invoke('sigma:resolve-browser-preview', url, sessionId),

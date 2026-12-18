@@ -12,6 +12,11 @@ interface PreviewWebview extends HTMLElement {
   reload: () => void
 }
 
+const props = defineProps<{
+  /** 产物入口:挂载时直接打开指定页面(工作区内路径或 file:// / http(s) 地址) */
+  initialTarget?: string
+}>()
+
 const input = ref('')
 const src = ref('')
 const message = ref('')
@@ -103,6 +108,9 @@ onMounted(() => {
   webview?.addEventListener('did-finish-load', onFinish)
   webview?.addEventListener('did-fail-load', onFail)
   webview?.addEventListener('did-navigate', syncNav)
+  // 产物入口:指定页面直接打开;未指定则保持原行为(工作区 index.html / 手输地址)
+  if (props.initialTarget)
+    input.value = props.initialTarget
   void load()
 })
 

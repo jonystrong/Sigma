@@ -10,7 +10,7 @@ import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import process from 'node:process'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { dialog, ipcMain, shell } from 'electron'
 import { createAgentEngine } from '../../src/agent/engine'
 
@@ -62,6 +62,66 @@ const BINARY_EXTENSIONS = new Set([
   '.mov',
   '.wasm',
 ])
+
+/** 媒体预览:扩展名 → MIME;键集合即白名单,表外文件不进媒体预览(与渲染层 mediaKindOf 对应) */
+const MEDIA_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.m4v': 'video/x-m4v',
+}
+
+/** 媒体预览大小上限:超出走 fail-honest 提示,不把超大 base64 塞进渲染层 */
+const MEDIA_MAX_BYTES = 64 * 1024 * 1024
+
+/** 依次探测工作区里的静态页面入口(index.html → dist → build) */
+function findStaticIndex(cwd: string): string | null {
+  for (const candidate of [
+    join(cwd, 'index.html'),
+    join(cwd, 'dist', 'index.html'),
+    join(cwd, 'build', 'index.html'),
+  ]) {
+    if (existsSync(candidate))
+      return candidate
+  }
+  return null
+}
+
+/** 从 package.json 的 dev 脚本猜开发服务器端口(3000 或 Vite 默认 5173) */
+async function devServerPort(cwd: string): Promise<number> {
+  let port = 5173
+  try {
+    const pkg = JSON.parse(await readFile(join(cwd, 'package.json'), 'utf8')) as { scripts?: Record<string, string> }
+    if (/3000/.test(pkg.scripts?.dev ?? ''))
+      port = 3000
+  }
+  catch {
+    // 解析失败时仍按 Vite 默认端口尝试
+  }
+  return port
+}
+
+/** 产物入口:解析指定的本地 HTML 页面(工作区内路径或 file://);不匹配则返回 null 走默认探测 */
+function resolveLocalPage(cwd: string, url: string): { kind: 'file', target: string } | null {
+  if (/^https?:\/\//i.test(url) || !/\.html?$/i.test(url))
+    return null
+  const candidate = url.startsWith('file://')
+    ? fileURLToPath(url)
+    : resolve(cwd, url)
+  const page = insideWorkspace(cwd, candidate)
+  if (!existsSync(page))
+    throw new Error(`页面不存在: ${candidate}`)
+  return { kind: 'file', target: pathToFileURL(page).href }
+}
 
 /** 所有路径先做工作区内校验,阻止渲染层借预览读取任意文件 */
 function insideWorkspace(root: string, requested: string): string {
@@ -304,6 +364,30 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
     }
   })
 
+  // 产物媒体预览:图片/视频以 data URL 返回;限工作区内、白名单扩展名、大小上限
+  ipcMain.handle('sigma:read-workspace-media', async (_event, requested: string, sessionId?: string) => {
+    const target = insideWorkspace(sessionId
+      ? engine.cwdOf(sessionId)
+      : engine.cwd, requested)
+    const ext = extname(target).toLowerCase()
+    const mime = MEDIA_MIME[ext]
+    if (!mime)
+      throw new Error(`不支持的媒体格式: ${ext || '(无扩展名)'}`)
+    const info = await stat(target).catch(() => null)
+    if (!info || info.isDirectory())
+      throw new Error(`不是可预览的文件: ${requested}`)
+    if (info.size > MEDIA_MAX_BYTES)
+      throw new Error(`文件超过媒体预览上限(${Math.round(MEDIA_MAX_BYTES / 1024 / 1024)} MB),请在系统中打开`)
+    const buffer = await readFile(target)
+    return {
+      path: target,
+      name: basename(target),
+      mime,
+      size: info.size,
+      dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
+    }
+  })
+
   // 一键打开当前目录的终端;优先系统终端,失败则退回资源管理器
   ipcMain.handle('sigma:open-workspace-terminal', async (_event, sessionId?: string) => {
     const cwd = resolve(sessionId
@@ -353,29 +437,19 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
     const cwd = resolve(sessionId
       ? engine.cwdOf(sessionId)
       : engine.cwd)
-    if (url && /^https?:\/\//i.test(url))
-      return { kind: 'url', target: url }
-    for (const candidate of [
-      join(cwd, 'index.html'),
-      join(cwd, 'dist', 'index.html'),
-      join(cwd, 'build', 'index.html'),
-    ]) {
-      if (existsSync(candidate))
-        return { kind: 'file', target: pathToFileURL(candidate).href }
+    if (url) {
+      if (/^https?:\/\//i.test(url))
+        return { kind: 'url', target: url }
+      // 产物预览:指定本地 HTML 页面(工作区内路径或 file://),存在才返回,否则显式报错
+      const page = resolveLocalPage(cwd, url)
+      if (page)
+        return page
     }
-    const packageFile = join(cwd, 'package.json')
-    if (existsSync(packageFile)) {
-      let port = 5173
-      try {
-        const pkg = JSON.parse(await readFile(packageFile, 'utf8')) as { scripts?: Record<string, string> }
-        if (/3000/.test(pkg.scripts?.dev ?? ''))
-          port = 3000
-      }
-      catch {
-        // 解析失败时仍按 Vite 默认端口尝试
-      }
-      return { kind: 'url', target: `http://localhost:${port}` }
-    }
+    const index = findStaticIndex(cwd)
+    if (index)
+      return { kind: 'file', target: pathToFileURL(index).href }
+    if (existsSync(join(cwd, 'package.json')))
+      return { kind: 'url', target: `http://localhost:${await devServerPort(cwd)}` }
     return { kind: 'folder', target: cwd }
   }
 
