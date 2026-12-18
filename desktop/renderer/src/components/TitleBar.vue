@@ -38,19 +38,31 @@ function runEdit(action: EditAction): void {
   sigma().editAction(action)
 }
 
-/** 样式主题切换:空值回原版;setThemeStyle 负责持久化、清洗与注入 */
-function onStyleChange(event: Event): void {
-  const value = (event.target as HTMLSelectElement).value
-  void setThemeStyle(value || null)
+/** 样式主题菜单开合;展开时刷新 ~/.sigma/themes 自定义列表(AI 新写入的文件即时可见) */
+const styleMenuOpen = ref(false)
+
+function toggleStyleMenu(): void {
+  styleMenuOpen.value = !styleMenuOpen.value
+  if (styleMenuOpen.value)
+    void refreshUserThemes()
+}
+
+/** 选择样式主题:空值回原版;setThemeStyle 负责持久化、清洗与注入 */
+function pickStyle(id: string): void {
+  styleMenuOpen.value = false
+  void setThemeStyle(id || null)
 }
 
 function onGlobalKeydown(e: KeyboardEvent): void {
-  if (e.key === 'Escape')
+  if (e.key === 'Escape') {
     editMenuOpen.value = false
+    styleMenuOpen.value = false
+  }
 }
 
 function onDocClick(): void {
   editMenuOpen.value = false
+  styleMenuOpen.value = false
 }
 
 onMounted(() => {
@@ -110,28 +122,63 @@ onUnmounted(() => {
         >
           {{ state.snapshot?.authConfigured ? 'credentials.json' : '未配置' }}
         </button>
-        <!-- 展开时刷新自定义主题列表:AI/用户新写入 ~/.sigma/themes 的文件即时可见 -->
-        <select
-          class="style-select"
-          :value="state.themeStyle ?? ''"
-          title="样式主题(主对话区样式保持原版)"
-          @change="onStyleChange"
-          @focus="refreshUserThemes()"
-        >
-          <option value="">
-            原版样式
-          </option>
-          <optgroup label="预设主题">
-            <option v-for="preset in THEME_PRESETS" :key="preset.id" :value="preset.id">
-              {{ preset.label }}
-            </option>
-          </optgroup>
-          <optgroup v-if="state.userThemes.length" label="自定义(~/.sigma/themes)">
-            <option v-for="theme in state.userThemes" :key="theme.id" :value="theme.id">
-              {{ theme.name }}
-            </option>
-          </optgroup>
-        </select>
+        <!-- 样式主题:调色板图标弹出菜单,色板预览 + 当前项打勾 -->
+        <div class="tb-item style-item">
+          <button
+            class="bar-btn"
+            :class="{ active: styleMenuOpen }"
+            title="样式主题(主对话区样式保持原版)"
+            @click.stop="toggleStyleMenu"
+          >
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+              <path d="M8 1.9a6.1 6.1 0 1 0 0 12.2c.9 0 1.4-.6 1.2-1.3-.3-.9.3-1.5 1.2-1.5h1.3A3.4 3.4 0 0 0 14.1 8 6.1 6.1 0 0 0 8 1.9Z" />
+              <circle class="fill" cx="5.2" cy="7.2" r="1" />
+              <circle class="fill" cx="8" cy="4.5" r="1" />
+              <circle class="fill" cx="10.9" cy="6.2" r="1" />
+            </svg>
+          </button>
+          <div v-if="styleMenuOpen" class="menu style-menu">
+            <button
+              class="menu-item"
+              :class="{ current: !state.themeStyle }"
+              @click="pickStyle('')"
+            >
+              <span class="swatch none" />
+              <span class="menu-label">原版样式</span>
+              <span v-if="!state.themeStyle" class="check">✓</span>
+            </button>
+            <div class="menu-group">
+              预设主题
+            </div>
+            <button
+              v-for="preset in THEME_PRESETS"
+              :key="preset.id"
+              class="menu-item"
+              :class="{ current: state.themeStyle === preset.id }"
+              @click="pickStyle(preset.id)"
+            >
+              <span class="swatch" :style="{ background: preset.swatch }" />
+              <span class="menu-label">{{ preset.label }}</span>
+              <span v-if="state.themeStyle === preset.id" class="check">✓</span>
+            </button>
+            <template v-if="state.userThemes.length">
+              <div class="menu-group">
+                自定义(~/.sigma/themes)
+              </div>
+              <button
+                v-for="theme in state.userThemes"
+                :key="theme.id"
+                class="menu-item"
+                :class="{ current: state.themeStyle === theme.id }"
+                @click="pickStyle(theme.id)"
+              >
+                <span class="swatch custom" />
+                <span class="menu-label">{{ theme.name }}</span>
+                <span v-if="state.themeStyle === theme.id" class="check">✓</span>
+              </button>
+            </template>
+          </div>
+        </div>
 
         <button
           class="bar-btn"
@@ -413,12 +460,46 @@ onUnmounted(() => {
   color: var(--on-danger);
 }
 
-/* 样式主题选择:与窗口按钮同高,收窄避免挤压标题 */
-.style-select {
-  max-width: 132px;
-  height: 26px;
-  margin-right: 6px;
-  padding: 0 4px;
+/* 样式主题菜单:靠右弹出,自定义主题多时内部滚动 */
+.style-item .menu {
+  left: auto;
+  right: 0;
+  max-height: 62vh;
+  overflow-y: auto;
+  min-width: 200px;
+}
+
+.menu-group {
+  padding: 6px 10px 2px;
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 色板预览:当前主题的配色速览 */
+.swatch {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.swatch.none {
+  border-style: dashed;
+  background: transparent;
+}
+
+.swatch.custom {
+  background: linear-gradient(135deg, var(--dim), var(--accent));
+}
+
+.menu-item.current {
+  color: var(--accent);
+}
+
+.menu-item .check {
+  color: var(--accent);
   font-size: 12px;
 }
 </style>
