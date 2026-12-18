@@ -764,6 +764,7 @@ pnpm typecheck && pnpm lint && pnpm test    # 每次行为变更的完成门槛
 
 <!-- 格式:- 日期 | 决策 | 理由。按时间倒序。 -->
 
+- 2026-12-18 | 斜杠命令弹出 + /compact + /skill:输入 `/` 自动弹命令面板(前缀过滤、↑/↓ 选择、Enter/Tab 执行、Esc 关闭),`/model` 前缀切模型选择模式(同键盘交互,Enter 直接切换);命令清单是渲染层本地副本(不 import 引擎侧代码,避免 node:fs 进渲染进程),执行仍走 `runCommand` 单一来源;`maybeAutoCompact` 增 `options.force`(手动压缩跳过双阈值,归档优先/安全切点不变);桌面 `sendMessage` 空闲时把 `/xxx` 路由到本地命令(排队时先入队,避免与回合并发改会话状态) | 用户要求"输入/自动打开命令下拉、上下键选择、加 /compact /skill,/model 上下键选模型"
 - 2026-12-18 | 样式主题系统:内置六预设(春·樱语/夏·沧浪/秋·枫火/冬·霜雪/亮色玻璃/暗色星空)+ 用户主题 `~/.sigma/themes/*.css`;注入链路 = `sanitizeThemeCss`(`:root` 纯变量提升 / 其余规则包 `@scope (.app) to (.chat-col)` 并加 `#app` 前缀 / 禁 @import 与非 data: url / `.chat-col` 选择器整条丢弃)→ 全局 `<style>`;主对话区锁定 = `.theme-locked` 钉死原调色板 + `@scope` 结构排除,样式文件无法影响主对话框;格式规范独立成 skill(`sigma-theme`)供 AI 生成兼容主题文件 | 用户要求"保留主对话框样式,其他地方允许自定义,内置春夏秋冬/玻璃/星空主题,并生成 AI 可用的格式 skill";样式文件是用户安装的展示资源,不进 ToolRegistry(铁律 17)
 - 2026-12-18 | 产物预览(v3 工具面增补):会话内工具写入的文件(变更记录按 path 聚合)按扩展名归类 页面/图片/视频/代码,右侧工具栏新增「产物」标签页(类型筛选 + 一键预览);html 经 `resolvePreviewTarget` 指定本地页面(工作区校验 + 存在性检查)走内置 webview,图片/视频走 `sigma:read-workspace-media`(data URL,扩展名白名单 + 64MB 上限),其余走文本预览;不可解码容器(mkv/avi)不进 `<video>`,如实归入代码/二进制提示 | 用户要求"对话生成的最终产物可直接在右侧工具栏打开预览";产物数据源复用变更追踪(单一来源),宿主能力仍只由用户点击触发(铁律 17)
 
