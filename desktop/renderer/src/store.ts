@@ -1489,8 +1489,15 @@ export async function sendMessage(text: string): Promise<void> {
   if (!text.trim() && state.attachments.length === 0)
     return
   // 正在执行:消息不丢,入队等上一轮结束后按序自动发送
+  // (斜杠命令同样排队:压缩/切模型不能与进行中的回合并发改会话状态)
   if (state.busy) {
     enqueueMessage(text)
+    return
+  }
+  // 斜杠命令不进模型上下文:本地执行,输出经引擎 notice 上屏
+  if (/^\/[a-z][\w-]*(?:\s|$)/i.test(text.trim())) {
+    state.input = ''
+    await runCommand(text.trim())
     return
   }
   const payload = composeMessage(text)

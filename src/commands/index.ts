@@ -3,7 +3,9 @@ import type { UsageTracker } from '../core/usage'
 import type { PermissionMode } from '../permissions/types'
 import type { SessionSummary } from '../session/store'
 import type { Session } from '../session/types'
+import { maybeAutoCompact } from '../compaction'
 import { PERMISSION_ORDER } from '../permissions/types'
+import { probeCapabilities } from '../pipeline/capability'
 
 /** 命令运行上下文:由 REPL 注入,命令本身不感知终端细节 */
 export interface CommandContext {
@@ -166,6 +168,40 @@ export const COMMANDS: CommandSpec[] = [
     description: '列出历史会话并选择一个恢复(消息与用量一并恢复)',
     run: async (ctx) => {
       await ctx.resume()
+    },
+  },
+  {
+    name: 'compact',
+    description: '手动压缩当前会话上下文(归档原文进记忆库,替换为带指针的摘要)',
+    run: async (ctx) => {
+      const config = ctx.deps.autoCompact
+      if (!config?.memory) {
+        ctx.print('当前会话未接入记忆库,无法压缩(压缩必须先归档原文,宁可上下文变长也不丢原文)')
+        return
+      }
+      const compacted = await maybeAutoCompact(ctx.session, config, ctx.tracker, { force: true })
+      ctx.print(compacted
+        ? `已压缩:原文已完整归档,上下文替换为带指针的摘要(现存 ${ctx.session.messages.length} 条消息)`
+        : '没有可压缩的内容(消息太少或找不到安全切点)')
+    },
+  },
+  {
+    name: 'skill',
+    description: '列出已安装的 skill 与添加方法(<name>/SKILL.md 放进 skills 目录即可)',
+    run: async (ctx) => {
+      const report = await probeCapabilities({ cwd: ctx.session.cwd ?? '', toolNames: [] })
+      if (report.skills.length === 0) {
+        ctx.print('尚未发现任何 skill。添加方法:把 <name>/SKILL.md(frontmatter 含 name 与 description)放进以下任一目录:项目 .claude/skills/ · ~/.claude/skills/ · ~/.sigma/skills/')
+        return
+      }
+      ctx.print(`已安装 ${report.skills.length} 个 skill:`)
+      for (const skill of report.skills) {
+        const detail = skill.description
+          ? ` · ${skill.description}`
+          : ''
+        ctx.print(`  · ${skill.name}${detail}(${skill.path})`)
+      }
+      ctx.print('添加:把 <name>/SKILL.md 放进项目 .claude/skills/ 或 ~/.claude/skills/、~/.sigma/skills/,下次能力探测即可发现')
     },
   },
   {

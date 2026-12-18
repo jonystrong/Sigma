@@ -13,6 +13,7 @@ const KEEP_RECENT = 4
 
 /**
  * 双阈值判定(消息数 & 累计 input tokens 都满足才压,防小会话误压)。
+ * 手动 /compact 传 options.force 跳过双阈值(用户明确要求压缩),其余安全检查照旧。
  *
  * R2 归档优先,顺序不可交换:
  * 1. 先把 [0, boundary) 原文冻结进记忆库 → 拿到指针;
@@ -26,15 +27,19 @@ export async function maybeAutoCompact(
   session: Session,
   config?: CompactionConfig,
   usage?: UsageTracker,
+  options?: { force?: boolean },
 ): Promise<boolean> {
   if (!config)
     return false
   if (!config.memory)
     return false
-  if (session.messages.length < config.maxMessages)
-    return false
-  if ((usage?.snapshot().inputTokens ?? 0) < config.maxInputTokens)
-    return false
+  // 双阈值只在自动压缩时生效;手动压缩是用户的明确动作,直接压
+  if (!options?.force) {
+    if (session.messages.length < config.maxMessages)
+      return false
+    if ((usage?.snapshot().inputTokens ?? 0) < config.maxInputTokens)
+      return false
+  }
   if (session.messages.length <= KEEP_RECENT)
     return false
 

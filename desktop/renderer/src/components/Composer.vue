@@ -52,12 +52,89 @@ const inputHistory = ref<string[]>([])
 /** 历史浏览游标;index 为 null 表示未在浏览 */
 const browse = ref<HistoryBrowse>({ ...IDLE_BROWSE })
 
-/** 斜杠命令菜单:会话/模型/权限有原生 UI,这里只留三条通用命令 */
-const COMMAND_ITEMS = [
-  { label: '帮助 (/help)', raw: '/help' },
-  { label: '用量统计 (/cost)', raw: '/cost' },
-  { label: '清空会话 (/clear)', raw: '/clear' },
+/** 斜杠命令清单(与 src/commands 注册表同名;桌面端可用的子集,渲染层不 import 引擎侧代码) */
+const SLASH_COMMANDS = [
+  { name: 'help', description: '显示命令与操作帮助' },
+  { name: 'cost', description: '显示会话累计用量' },
+  { name: 'compact', description: '压缩上下文:归档原文进记忆库,替换为带指针的摘要' },
+  { name: 'skill', description: '列出已安装 skill 与添加方法' },
+  { name: 'model', description: '切换模型(上下键选择)' },
+  { name: 'permissions', description: '查看/切换权限模式' },
+  { name: 'clear', description: '清空当前会话,开始新会话' },
 ] as const
+
+/** 工具栏 ⌘ 菜单与输入 / 弹出共用这份清单 */
+const COMMAND_ITEMS = SLASH_COMMANDS.map(c => ({ label: `/${c.name}`, description: c.description, raw: `/${c.name}` }))
+
+/** 斜杠弹出状态:输入以 / 开头自动出现;↑/↓ 选择,Enter/Tab 确认 */
+const slashOpen = ref(false)
+const slashIndex = ref(0)
+/** /model 前缀切到模型选择模式:列表换成模型,Enter 直接切换 */
+const slashMode = computed<'command' | 'model'>(() => {
+  return /^\/model(?:\s|$)/.test(composerInput.value)
+    ? 'model'
+    : 'command'
+})
+const slashFilter = computed(() => {
+  const text = composerInput.value
+  if (slashMode.value === 'model')
+    return text.replace(/^\/model\s*/, '').trim()
+  return text.replace(/^\//, '')
+})
+
+/** 命令模式:按前缀过滤 */
+const slashCommands = computed(() =>
+  SLASH_COMMANDS.filter(c => slashFilter.value === '' || c.name.startsWith(slashFilter.value)),
+)
+
+/** 模型模式:按 id/显示名/入口名模糊过滤 */
+const slashModels = computed(() => {
+  const query = slashFilter.value.toLowerCase()
+  if (!query)
+    return modelOptions.value
+  return modelOptions.value.filter(m =>
+    m.label.toLowerCase().includes(query)
+    || m.id.toLowerCase().includes(query)
+    || m.providerName.toLowerCase().includes(query))
+})
+
+function slashCount(): number {
+  return slashMode.value === 'model'
+    ? slashModels.value.length
+    : slashCommands.value.length
+}
+
+watch(composerInput, (text) => {
+  slashOpen.value = /^\/\S*$/.test(text) || /^\/model(?:\s.*)?$/.test(text)
+  if (!slashOpen.value)
+    slashIndex.value = 0
+})
+
+// 过滤条件或模式变化时,高亮回到第一项
+watch([slashMode, slashFilter], () => {
+  slashIndex.value = 0
+})
+
+/** 确认高亮项:命令直接执行(/model 先切到模型列表),模型立即切换 */
+function pickSlash(): void {
+  if (slashMode.value === 'model') {
+    const option = slashModels.value[slashIndex.value]
+    if (option) {
+      composerInput.value = ''
+      void switchModel(option)
+    }
+    return
+  }
+  const item = slashCommands.value[slashIndex.value]
+  if (!item)
+    return
+  if (item.name === 'model') {
+    composerInput.value = '/model '
+    return
+  }
+  composerInput.value = ''
+  void runCommand(`/${item.name}`)
+}
 
 const canSend = computed(() => state.input.trim().length > 0 || state.attachments.length > 0)
 
@@ -194,6 +271,31 @@ function recallEntry(text: string): void {
 
 function onInputKeydown(e: KeyboardEvent): void {
   const el = inputEl.value
+  // 斜杠弹出优先接管:↑/↓ 选择、Enter/Tab 确认、Esc 关闭;列表为空时不接管
+  if (slashOpen.value && !e.isComposing && !e.altKey && !e.ctrlKey && !e.metaKey) {
+    const count = slashCount()
+    if (count > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault()
+        slashIndex.value = (slashIndex.value + 1) % count
+        return
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault()
+        slashIndex.value = (slashIndex.value - 1 + count) % count
+        return
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault()
+        pickSlash()
+        return
+      }
+      if (e.key === 'Escape') {
+        slashOpen.value = false
+        return
+      }
+    }
+  }
   // Enter 发送,Shift+Enter 换行;输入法组词中的 Enter 不触发
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
@@ -273,6 +375,37 @@ onUnmounted(() => {
       @focusin="onFocusIn"
       @focusout="onFocusOut"
     >
+      <!-- 斜杠弹出:输入 / 自动出现;命令按前缀过滤,/model 进入模型选择(↑/↓ + Enter) -->
+      <div v-if="slashOpen && slashCount() > 0" class="slash-menu">
+        <template v-if="slashMode === 'command'">
+          <button
+            v-for="(item, i) in slashCommands"
+            :key="item.name"
+            class="slash-item"
+            :class="{ active: i === slashIndex }"
+            @click="slashIndex = i; pickSlash()"
+            @mousemove="slashIndex = i"
+          >
+            <span class="slash-cmd">/{{ item.name }}</span>
+            <span class="slash-desc">{{ item.description }}</span>
+          </button>
+        </template>
+        <template v-else>
+          <button
+            v-for="(m, i) in slashModels"
+            :key="m.key"
+            class="slash-item"
+            :class="{ active: i === slashIndex }"
+            :title="m.providerName ? `${m.id} · 入口:${m.providerName}` : m.id"
+            @click="slashIndex = i; pickSlash()"
+            @mousemove="slashIndex = i"
+          >
+            <span class="check" :class="{ hidden: !m.active }">✓</span>
+            <span class="slash-cmd">{{ m.label }}</span>
+            <span class="slash-desc">{{ m.providerName || m.id }}</span>
+          </button>
+        </template>
+      </div>
       <textarea
         ref="inputEl"
         v-model="composerInput"
@@ -315,6 +448,7 @@ onUnmounted(() => {
               v-for="c in COMMAND_ITEMS"
               :key="c.raw"
               class="menu-item"
+              :title="c.description"
               @click="execCommand(c.raw)"
             >
               {{ c.label }}
@@ -413,6 +547,55 @@ onUnmounted(() => {
   background: transparent;
   border: none;
   overflow-y: hidden;
+}
+
+/* 斜杠弹出:悬浮在输入框上方,列表限高滚动 */
+.slash-menu {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px var(--shadow-color);
+}
+
+.slash-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+
+.slash-item.active {
+  background: var(--accent-soft);
+}
+
+.slash-cmd {
+  flex-shrink: 0;
+  color: var(--accent);
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace;
+}
+
+.slash-desc {
+  flex: 1;
+  overflow: hidden;
+  color: var(--dim);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .chips {
