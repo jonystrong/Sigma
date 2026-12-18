@@ -1,0 +1,108 @@
+/* Sigma 样式主题 · 夏 · 沧浪(summer)
+   契约见 .claude/skills/sigma-theme/SKILL.md;
+   主对话区(.chat-col)受保护,本文件不写它的选择器。 */
+
+/* ===== 暗色:海夜 ===== */
+:root {
+  --bg: #0e1a1f;
+  --panel: #14242c;
+  --border: #23414f;
+  --text: #ddeefa;
+  --dim: #7f9cae;
+  --accent: #35c2d6;
+  --danger: #e5484d;
+  --warn: #f0b429;
+  --ok: #3ecf8e;
+  --accent-soft: rgb(53 194 214 / 10%);
+  --accent-strong: rgb(53 194 214 / 16%);
+  --on-accent: #062b30;
+  --danger-soft: rgb(229 72 77 / 10%);
+  --danger-border: #5a2a2d;
+  --ok-border: #2f4a38;
+  --on-danger: #ffffff;
+  --overlay: rgb(14 26 31 / 60%);
+  --shadow-color: rgb(0 0 0 / 50%);
+  --md-code-bg: #101e26;
+  --hl-keyword: #6fc3df;
+  --hl-string: #5ecf9a;
+  --hl-number: #e8b566;
+  --hl-comment: #6e8494;
+  --hl-title: #62b6ea;
+  --hl-built: #e0c388;
+  --hl-attr: #7fd6c0;
+}
+
+/* ===== 亮色:海昼 ===== */
+html.light {
+  --bg: #eff9fb;
+  --panel: #ffffff;
+  --border: #cfe6ee;
+  --text: #12313a;
+  --dim: #628394;
+  --accent: #0e9cb4;
+  --danger: #cf3f44;
+  --warn: #b7791f;
+  --ok: #1f8f5f;
+  --accent-soft: rgb(14 156 180 / 10%);
+  --accent-strong: rgb(14 156 180 / 16%);
+  --on-accent: #eafafd;
+  --danger-soft: rgb(207 63 68 / 8%);
+  --danger-border: #eac3c4;
+  --ok-border: #bfdcc9;
+  --on-danger: #ffffff;
+  --overlay: rgb(18 49 58 / 30%);
+  --shadow-color: rgb(18 49 58 / 12%);
+  --md-code-bg: #eef6f8;
+  --hl-keyword: #0e7c9c;
+  --hl-string: #1f8f5f;
+  --hl-number: #b76b01;
+  --hl-comment: #93a9b3;
+  --hl-title: #1273b8;
+  --hl-built: #9a6a12;
+  --hl-attr: #0e8a78;
+}
+
+/* ===== 主题元素:海浪与日光 ===== */
+
+/* 应用底色:右上日光在海面留下的光带 */
+.app {
+  background:
+    radial-gradient(55% 38% at 100% 0%, rgb(53 194 214 / 9%), transparent 70%),
+    radial-gradient(45% 30% at 0% 85%, rgb(76 142 247 / 6%), transparent 70%),
+    var(--bg);
+}
+
+/* 标题栏底部:海青 → 浪蓝 → 涟漪绿 发丝线 */
+.titlebar {
+  position: relative;
+  border-bottom-color: transparent;
+}
+
+.titlebar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, #35c2d6, #4c8ef7 50%, #7fd6a4);
+  opacity: 0.85;
+}
+
+/* 会话侧栏:缓浪波点 */
+.sidebar {
+  background-image: radial-gradient(circle at 14px 12px, rgb(53 194 214 / 13%) 3px, transparent 3.5px);
+  background-size: 110px 88px;
+}
+
+/* 工具栏:右上角一轮日光 */
+.tool-sidebar {
+  background:
+    radial-gradient(circle at 85% 0%, rgb(240 180 41 / 10%), transparent 42%),
+    var(--panel);
+}
+
+/* 工具栏标签行:海青发丝线 */
+.tabbar {
+  box-shadow: inset 0 -1px 0 rgb(53 194 214 / 20%);
+}

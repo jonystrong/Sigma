@@ -1,0 +1,104 @@
+/* Sigma 样式主题 · 亮色玻璃(light-glass)
+   玻璃拟态:半透明白面板 + backdrop-filter 磨砂,配彩色渐变画布。
+   契约见 .claude/skills/sigma-theme/SKILL.md;
+   主对话区(.chat-col)受保护,本文件不写它的选择器。
+   建议:明暗模式均可使用(变量已按亮色基调给出)。 */
+
+/* ===== 暗色模式下同样按亮色玻璃基调渲染 ===== */
+:root {
+  --bg: #e9f0f9;
+  --panel: #f7faff;
+  --border: #ccd9e8;
+  --text: #1c2733;
+  --dim: #5d6b7d;
+  --accent: #3d7bfd;
+  --danger: #d33;
+  --warn: #b7791f;
+  --ok: #15803d;
+  --accent-soft: rgb(61 123 253 / 10%);
+  --accent-strong: rgb(61 123 253 / 16%);
+  --on-accent: #eef4ff;
+  --danger-soft: rgb(211 51 51 / 8%);
+  --danger-border: #e7bcbc;
+  --ok-border: #bfdccb;
+  --on-danger: #ffffff;
+  --overlay: rgb(28 39 51 / 35%);
+  --shadow-color: rgb(31 45 88 / 14%);
+  --md-code-bg: #eef3fa;
+  --hl-keyword: #a626a4;
+  --hl-string: #50a14f;
+  --hl-number: #b76b01;
+  --hl-comment: #9aa0a6;
+  --hl-title: #4078f2;
+  --hl-built: #c18401;
+  --hl-attr: #b76b01;
+}
+
+/* ===== 亮色模式:同一套玻璃基调 ===== */
+html.light {
+  --bg: #e9f0f9;
+  --panel: #f7faff;
+  --border: #ccd9e8;
+  --text: #1c2733;
+  --dim: #5d6b7d;
+  --accent: #3d7bfd;
+  --danger: #d33;
+  --warn: #b7791f;
+  --ok: #15803d;
+  --accent-soft: rgb(61 123 253 / 10%);
+  --accent-strong: rgb(61 123 253 / 16%);
+  --on-accent: #eef4ff;
+  --danger-soft: rgb(211 51 51 / 8%);
+  --danger-border: #e7bcbc;
+  --ok-border: #bfdccb;
+  --on-danger: #ffffff;
+  --overlay: rgb(28 39 51 / 35%);
+  --shadow-color: rgb(31 45 88 / 14%);
+  --md-code-bg: #eef3fa;
+  --hl-keyword: #a626a4;
+  --hl-string: #50a14f;
+  --hl-number: #b76b01;
+  --hl-comment: #9aa0a6;
+  --hl-title: #4078f2;
+  --hl-built: #c18401;
+  --hl-attr: #b76b01;
+}
+
+/* ===== 主题元素:玻璃 ===== */
+
+/* 画布:晨雾多彩渐变,给磨砂面板提供可折射的底色 */
+.app {
+  background: linear-gradient(135deg, #dcebff 0%, #f3e9ff 40%, #e2f6ff 75%, #fdeef4 100%);
+}
+
+/* 三块面板:半透明白 + 磨砂 + 细白描边 */
+.sidebar,
+.tool-sidebar,
+.titlebar {
+  background: rgb(255 255 255 / 55%);
+  backdrop-filter: blur(18px) saturate(1.5);
+  border-color: rgb(255 255 255 / 65%);
+  box-shadow: 0 8px 32px rgb(31 45 88 / 10%);
+}
+
+/* 工具栏标签行:更薄的一层玻璃 */
+.tabbar {
+  background: rgb(255 255 255 / 40%);
+  backdrop-filter: blur(12px);
+}
+
+/* 标题栏底部:玻璃高光发丝线 */
+.titlebar {
+  position: relative;
+  border-bottom-color: transparent;
+}
+
+.titlebar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 90%), transparent);
+}

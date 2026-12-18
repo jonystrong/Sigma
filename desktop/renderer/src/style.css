@@ -171,3 +171,65 @@ select:focus {
 .titlebar a {
   -webkit-app-region: no-drag;
 }
+
+/* ===== 主对话区样式锁定 =====
+   样式主题文件被注入器包进 @scope (.app) to (.chat-col),结构上排除本子树;
+   这里再把原始调色板钉死一遍,主题的 :root / html.light 变量对主对话框不生效。
+   数值必须与上方 :root 和 html.light 保持一致;契约见 .claude/skills/sigma-theme/SKILL.md */
+.chat-col.theme-locked {
+  --bg: #101418;
+  --panel: #171d24;
+  --border: #2a323c;
+  --text: #d7dde3;
+  --dim: #8a949e;
+  --accent: #4cc9f0;
+  --danger: #e5484d;
+  --warn: #f5a524;
+  --ok: #4ade80;
+  --accent-soft: rgb(76 201 240 / 8%);
+  --accent-strong: rgb(76 201 240 / 14%);
+  --on-accent: #12313a;
+  --danger-soft: rgb(229 72 77 / 8%);
+  --danger-border: #5a2a2d;
+  --ok-border: #2f4a38;
+  --on-danger: #ffffff;
+  --overlay: rgb(0 0 0 / 55%);
+  --shadow-color: rgb(0 0 0 / 50%);
+  --md-code-bg: #0d1117;
+  --hl-keyword: #c678dd;
+  --hl-string: #98c379;
+  --hl-number: #d19a66;
+  --hl-comment: #7f848e;
+  --hl-title: #61afef;
+  --hl-built: #e5c07b;
+  --hl-attr: #d19a66;
+}
+
+html.light .chat-col.theme-locked {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: #d9dee3;
+  --text: #1a1f24;
+  --dim: #5f6b76;
+  --accent: #0a84d0;
+  --danger: #d33;
+  --warn: #b7791f;
+  --ok: #15803d;
+  --accent-soft: rgb(10 132 208 / 10%);
+  --accent-strong: rgb(10 132 208 / 16%);
+  --on-accent: #eaf6ff;
+  --danger-soft: rgb(211 51 51 / 8%);
+  --danger-border: #e7bcbc;
+  --ok-border: #bfdccb;
+  --on-danger: #ffffff;
+  --overlay: rgb(0 0 0 / 30%);
+  --shadow-color: rgb(0 0 0 / 12%);
+  --md-code-bg: #eef1f4;
+  --hl-keyword: #a626a4;
+  --hl-string: #50a14f;
+  --hl-number: #b76b01;
+  --hl-comment: #9aa0a6;
+  --hl-title: #4078f2;
+  --hl-built: #c18401;
+  --hl-attr: #b76b01;
+}

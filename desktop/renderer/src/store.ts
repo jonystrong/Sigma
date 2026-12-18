@@ -1,8 +1,10 @@
 import type { InterruptMode, TurnVerdict } from '../../../src/pipeline/types'
-import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary, TurnPlan } from './sigma'
+import type { AgentEvent, AgentMessage, AuthField, ChatEntry, ChoiceDecision, ChoiceRequest, EngineEvent, EngineSnapshot, EngineTurn, FileChangeRecord, FileContent, GrantRequestDetail, GroupMeta, GroupMetaMap, ModelListInfo, ModelProfile, ModelProfilesInfo, PermissionMode, PermissionRequest, PickedFile, SessionSearchHit, SessionSummary, TurnPlan, UserThemeMeta } from './sigma'
 import { computed, reactive } from 'vue'
 import { mergeFileChange } from '../../../src/agent/file-changes'
 import { sigma } from './sigma'
+import { mountThemeStyle, sanitizeThemeCss } from './theme-style'
+import { presetThemeOf } from './themes'
 import { artifactKindOf } from './toolbar-utils'
 
 interface Notice {
@@ -107,6 +109,10 @@ export interface SigmaState {
   armedRemoveSessionId: string | null
   /** 明暗主题;localStorage('sigma-theme') 持久化,默认暗色 */
   theme: ThemeMode
+  /** 当前样式主题 id(内置预设或 ~/.sigma/themes 文件);null = 原版外观 */
+  themeStyle: string | null
+  /** ~/.sigma/themes 自定义样式主题列表(标题栏选择器用) */
+  userThemes: UserThemeMeta[]
   /** 会话累计用量(EngineSnapshot 不含,由 usage 事件累加,session-changed 时清零) */
   totals: { inputTokens: number, outputTokens: number }
   /** 会话组展示信息:自定义名 / 置顶,键是工作目录(空串=未记录目录) */
@@ -177,6 +183,8 @@ export const state = reactive<SigmaState>({
   profiles: null,
   armedRemoveSessionId: null,
   theme: 'dark',
+  themeStyle: null,
+  userThemes: [],
   totals: { inputTokens: 0, outputTokens: 0 },
   groupMeta: {},
   collapsedGroups: [],
@@ -482,6 +490,65 @@ export function toggleTheme(): void {
     : 'light'
   localStorage.setItem(THEME_KEY, state.theme)
   applyTheme(state.theme)
+}
+
+const THEME_STYLE_KEY = 'sigma-theme-style'
+
+/** 样式主题显示名:预设用中文标签,自定义主题用文件名 */
+function themeStyleLabel(id: string): string {
+  return presetThemeOf(id)?.label ?? `${id}.css`
+}
+
+/** 应用样式主题:预设走内置内容,自定义经 IPC 读取;清洗失败退回原版并提示 */
+export async function setThemeStyle(id: string | null): Promise<void> {
+  localStorage.setItem(THEME_STYLE_KEY, id ?? '')
+  state.themeStyle = id
+  try {
+    if (!id) {
+      mountThemeStyle(null)
+      return
+    }
+    const preset = presetThemeOf(id)
+    const source = preset?.css ?? (await sigma().readUserTheme(id)).css
+    const { css, removed } = sanitizeThemeCss(source)
+    mountThemeStyle(css)
+    if (removed.length) {
+      pushNotice('warn', `样式主题「${themeStyleLabel(id)}」忽略了 ${removed.length} 条规则:${removed.slice(0, 3).join(';')}`)
+    }
+  }
+  catch (error) {
+    mountThemeStyle(null)
+    state.themeStyle = null
+    pushError(`样式主题加载失败,已回退原版: ${error instanceof Error
+      ? error.message
+      : String(error)}`)
+  }
+}
+
+/** 拉取 ~/.sigma/themes 自定义主题列表;目录缺失/读取失败只是没有可选项,不打扰 */
+export async function refreshUserThemes(): Promise<void> {
+  try {
+    state.userThemes = await sigma().listUserThemes()
+  }
+  catch {
+    // 忽略:仅影响标题栏自定义分组
+  }
+}
+
+/** 启动恢复样式主题(main.ts 挂载前调用):预设同步注入免闪烁,自定义异步补挂 */
+export function initThemeStyle(): void {
+  const saved = localStorage.getItem(THEME_STYLE_KEY)
+  const preset = saved
+    ? presetThemeOf(saved)
+    : undefined
+  if (saved && preset) {
+    state.themeStyle = saved
+    mountThemeStyle(sanitizeThemeCss(preset.css).css)
+  }
+  else if (saved) {
+    void setThemeStyle(saved)
+  }
+  void refreshUserThemes()
 }
 
 /** 切换侧边栏显隐(收起后聊天区占满整行) */

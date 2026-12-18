@@ -2,7 +2,8 @@
 import type { SigmaBridge } from '../sigma'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { sigma } from '../sigma'
-import { openCredentialsFolder, sessionTitle, state, toggleSidebar, toggleTheme } from '../store'
+import { openCredentialsFolder, refreshUserThemes, sessionTitle, setThemeStyle, state, toggleSidebar, toggleTheme } from '../store'
+import { THEME_PRESETS } from '../themes'
 
 type WindowAction = 'minimize' | 'toggle-maximize' | 'close'
 type EditAction = Parameters<SigmaBridge['editAction']>[0]
@@ -35,6 +36,12 @@ function toggleEditMenu(): void {
 function runEdit(action: EditAction): void {
   editMenuOpen.value = false
   sigma().editAction(action)
+}
+
+/** 样式主题切换:空值回原版;setThemeStyle 负责持久化、清洗与注入 */
+function onStyleChange(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value
+  void setThemeStyle(value || null)
 }
 
 function onGlobalKeydown(e: KeyboardEvent): void {
@@ -103,6 +110,29 @@ onUnmounted(() => {
         >
           {{ state.snapshot?.authConfigured ? 'credentials.json' : '未配置' }}
         </button>
+        <!-- 展开时刷新自定义主题列表:AI/用户新写入 ~/.sigma/themes 的文件即时可见 -->
+        <select
+          class="style-select"
+          :value="state.themeStyle ?? ''"
+          title="样式主题(主对话区样式保持原版)"
+          @change="onStyleChange"
+          @focus="refreshUserThemes()"
+        >
+          <option value="">
+            原版样式
+          </option>
+          <optgroup label="预设主题">
+            <option v-for="preset in THEME_PRESETS" :key="preset.id" :value="preset.id">
+              {{ preset.label }}
+            </option>
+          </optgroup>
+          <optgroup v-if="state.userThemes.length" label="自定义(~/.sigma/themes)">
+            <option v-for="theme in state.userThemes" :key="theme.id" :value="theme.id">
+              {{ theme.name }}
+            </option>
+          </optgroup>
+        </select>
+
         <button
           class="bar-btn"
           title="设置(模型与凭证)"
@@ -381,5 +411,14 @@ onUnmounted(() => {
 .win-btn.close:active {
   background: var(--danger);
   color: var(--on-danger);
+}
+
+/* 样式主题选择:与窗口按钮同高,收窄避免挤压标题 */
+.style-select {
+  max-width: 132px;
+  height: 26px;
+  margin-right: 6px;
+  padding: 0 4px;
+  font-size: 12px;
 }
 </style>

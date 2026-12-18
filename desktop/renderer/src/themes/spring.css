@@ -1,0 +1,107 @@
+/* Sigma 样式主题 · 春 · 樱语(spring)
+   契约见 .claude/skills/sigma-theme/SKILL.md;
+   主对话区(.chat-col)受保护,本文件不写它的选择器。 */
+
+/* ===== 暗色:樱夜 ===== */
+:root {
+  --bg: #1a1721;
+  --panel: #251d2c;
+  --border: #3f2f42;
+  --text: #f2e4ee;
+  --dim: #a48fa6;
+  --accent: #f28bb4;
+  --danger: #e56a7a;
+  --warn: #e7b34c;
+  --ok: #7fce8f;
+  --accent-soft: rgb(242 139 180 / 10%);
+  --accent-strong: rgb(242 139 180 / 16%);
+  --on-accent: #3a1224;
+  --danger-soft: rgb(229 106 122 / 10%);
+  --danger-border: #5a2a33;
+  --ok-border: #2f4a38;
+  --on-danger: #ffffff;
+  --overlay: rgb(26 23 33 / 60%);
+  --shadow-color: rgb(0 0 0 / 50%);
+  --md-code-bg: #201a26;
+  --hl-keyword: #e58cc0;
+  --hl-string: #9ad48e;
+  --hl-number: #e8a26a;
+  --hl-comment: #8d7d96;
+  --hl-title: #f0a0c0;
+  --hl-built: #e7c58c;
+  --hl-attr: #e8a26a;
+}
+
+/* ===== 亮色:樱昼 ===== */
+html.light {
+  --bg: #fbf1f5;
+  --panel: #ffffff;
+  --border: #eed3e0;
+  --text: #43303c;
+  --dim: #9c8191;
+  --accent: #d95a8c;
+  --danger: #c94656;
+  --warn: #b7791f;
+  --ok: #2f855a;
+  --accent-soft: rgb(217 90 140 / 10%);
+  --accent-strong: rgb(217 90 140 / 16%);
+  --on-accent: #fff5f9;
+  --danger-soft: rgb(201 70 86 / 8%);
+  --danger-border: #ecc3ca;
+  --ok-border: #bfdccb;
+  --on-danger: #ffffff;
+  --overlay: rgb(67 48 60 / 30%);
+  --shadow-color: rgb(67 48 60 / 12%);
+  --md-code-bg: #f7ecf1;
+  --hl-keyword: #b94888;
+  --hl-string: #3f8f3f;
+  --hl-number: #b76b01;
+  --hl-comment: #a08d98;
+  --hl-title: #c2558a;
+  --hl-built: #9a6a12;
+  --hl-attr: #b76b01;
+}
+
+/* ===== 主题元素:樱花 ===== */
+
+/* 应用底色:右上一片樱粉光晕,左下一抹新绿 */
+.app {
+  background:
+    radial-gradient(60% 40% at 100% 0%, rgb(242 139 180 / 7%), transparent 70%),
+    radial-gradient(50% 35% at 0% 100%, rgb(154 212 142 / 6%), transparent 70%),
+    var(--bg);
+}
+
+/* 标题栏底部:樱粉 → 藤紫 → 嫩绿 发丝线 */
+.titlebar {
+  position: relative;
+  border-bottom-color: transparent;
+}
+
+.titlebar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, #f28bb4, #c9a7e0 45%, #9ad48e);
+  opacity: 0.85;
+}
+
+/* 会话侧栏:稀疏樱瓣圆点 */
+.sidebar {
+  background-image: radial-gradient(circle at 10px 14px, rgb(242 139 180 / 14%) 3px, transparent 3.5px);
+  background-size: 96px 96px;
+}
+
+/* 工具栏:藤紫小花点 */
+.tool-sidebar {
+  background-image: radial-gradient(circle at 18px 10px, rgb(201 167 224 / 12%) 2.5px, transparent 3px);
+  background-size: 120px 110px;
+}
+
+/* 工具栏标签行:樱粉发丝线 */
+.tabbar {
+  box-shadow: inset 0 -1px 0 rgb(242 139 180 / 18%);
+}

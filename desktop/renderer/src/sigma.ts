@@ -109,6 +109,17 @@ export interface WorkspaceMediaContent {
   dataUrl: string
 }
 
+/** ~/.sigma/themes 下的自定义样式主题条目 */
+export interface UserThemeMeta {
+  id: string
+  name: string
+}
+
+/** 自定义样式主题文件内容(css 为原始文件正文,注入前经 sanitizeThemeCss 清洗) */
+interface UserThemeFile extends UserThemeMeta {
+  css: string
+}
+
 /** 打开浏览器预览的结果:URL / 本地 index.html / 兜底打开目录 */
 interface PreviewOpenResult {
   kind: 'url' | 'file' | 'folder'
@@ -166,6 +177,8 @@ export interface SigmaBridge {
   listWorkspaceFiles: (sessionId?: string) => Promise<WorkspaceTree>
   readWorkspaceFile: (path: string, sessionId?: string) => Promise<WorkspaceFileContent>
   readWorkspaceMedia: (path: string, sessionId?: string) => Promise<WorkspaceMediaContent>
+  listUserThemes: () => Promise<UserThemeMeta[]>
+  readUserTheme: (id: string) => Promise<UserThemeFile>
   openWorkspaceTerminal: (sessionId?: string) => Promise<void>
   openBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>
   resolveBrowserPreview: (url?: string, sessionId?: string) => Promise<PreviewOpenResult>

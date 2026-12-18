@@ -1,0 +1,107 @@
+/* Sigma 样式主题 · 秋 · 枫火(autumn)
+   契约见 .claude/skills/sigma-theme/SKILL.md;
+   主对话区(.chat-col)受保护,本文件不写它的选择器。 */
+
+/* ===== 暗色:枫夜 ===== */
+:root {
+  --bg: #1c1410;
+  --panel: #271c14;
+  --border: #453125;
+  --text: #f3e8da;
+  --dim: #a8917d;
+  --accent: #e8853d;
+  --danger: #d9534f;
+  --warn: #e2b13c;
+  --ok: #9bb55f;
+  --accent-soft: rgb(232 133 61 / 10%);
+  --accent-strong: rgb(232 133 61 / 16%);
+  --on-accent: #35190a;
+  --danger-soft: rgb(217 83 79 / 10%);
+  --danger-border: #5a2c2a;
+  --ok-border: #3d4a2a;
+  --on-danger: #ffffff;
+  --overlay: rgb(28 20 16 / 60%);
+  --shadow-color: rgb(0 0 0 / 50%);
+  --md-code-bg: #221912;
+  --hl-keyword: #e8927c;
+  --hl-string: #c9b458;
+  --hl-number: #e8a26a;
+  --hl-comment: #96826e;
+  --hl-title: #f0b07c;
+  --hl-built: #e2b13c;
+  --hl-attr: #d98a4a;
+}
+
+/* ===== 亮色:枫昼 ===== */
+html.light {
+  --bg: #faf4ec;
+  --panel: #ffffff;
+  --border: #ecd9c3;
+  --text: #40311f;
+  --dim: #98826a;
+  --accent: #c96a24;
+  --danger: #c04844;
+  --warn: #a3781a;
+  --ok: #6b8f3c;
+  --accent-soft: rgb(201 106 36 / 10%);
+  --accent-strong: rgb(201 106 36 / 16%);
+  --on-accent: #fff6ec;
+  --danger-soft: rgb(192 72 68 / 8%);
+  --danger-border: #eac6c0;
+  --ok-border: #d3ddb8;
+  --on-danger: #ffffff;
+  --overlay: rgb(64 49 31 / 30%);
+  --shadow-color: rgb(64 49 31 / 12%);
+  --md-code-bg: #f5ede1;
+  --hl-keyword: #b45338;
+  --hl-string: #7a8f2e;
+  --hl-number: #b76b01;
+  --hl-comment: #a5927c;
+  --hl-title: #b8622a;
+  --hl-built: #94690f;
+  --hl-attr: #ad6a24;
+}
+
+/* ===== 主题元素:枫叶与落日 ===== */
+
+/* 应用底色:左上枫红余晖 */
+.app {
+  background:
+    radial-gradient(55% 40% at 0% 0%, rgb(217 83 79 / 8%), transparent 70%),
+    radial-gradient(45% 35% at 100% 90%, rgb(226 177 60 / 7%), transparent 70%),
+    var(--bg);
+}
+
+/* 标题栏底部:枫橙 → 枫红 → 麦金 发丝线 */
+.titlebar {
+  position: relative;
+  border-bottom-color: transparent;
+}
+
+.titlebar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, #e8853d, #d9534f 50%, #e2b13c);
+  opacity: 0.85;
+}
+
+/* 会话侧栏:飘落的枫叶点 */
+.sidebar {
+  background-image: radial-gradient(circle at 12px 16px, rgb(232 133 61 / 15%) 3px, transparent 3.5px);
+  background-size: 104px 92px;
+}
+
+/* 工具栏:麦金光尘 */
+.tool-sidebar {
+  background-image: radial-gradient(circle at 16px 12px, rgb(226 177 60 / 12%) 2.5px, transparent 3px);
+  background-size: 116px 104px;
+}
+
+/* 工具栏标签行:枫橙发丝线 */
+.tabbar {
+  box-shadow: inset 0 -1px 0 rgb(232 133 61 / 20%);
+}

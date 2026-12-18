@@ -83,6 +83,12 @@ const MEDIA_MIME: Record<string, string> = {
 /** 媒体预览大小上限:超出走 fail-honest 提示,不把超大 base64 塞进渲染层 */
 const MEDIA_MAX_BYTES = 64 * 1024 * 1024
 
+/** 用户样式主题目录:AI 或用户把 *.css 放进来即可在标题栏选用(与渲染层 256KB 上限一致) */
+const USER_THEME_DIR = join(homedir(), '.sigma', 'themes')
+const USER_THEME_MAX_BYTES = 256 * 1024
+/** 主题 id 只允许字母/数字/下划线/连字符/CJK,防路径拼接 */
+const USER_THEME_ID_RE = /^[\p{L}\p{N}_-]+$/u
+
 /** 依次探测工作区里的静态页面入口(index.html → dist → build) */
 function findStaticIndex(cwd: string): string | null {
   for (const candidate of [
@@ -386,6 +392,40 @@ export async function createEngineHost(): Promise<{ attach: (webContents: WebCon
       size: info.size,
       dataUrl: `data:${mime};base64,${buffer.toString('base64')}`,
     }
+  })
+
+  // 用户样式主题:列出 ~/.sigma/themes/*.css(标题栏选择器数据源)
+  ipcMain.handle('sigma:list-user-themes', async () => {
+    const names = await readdir(USER_THEME_DIR).catch(() => [] as string[])
+    const themes: Array<{ id: string, name: string }> = []
+    for (const name of names) {
+      if (!name.toLowerCase().endsWith('.css'))
+        continue
+      const info = await stat(join(USER_THEME_DIR, name)).catch(() => null)
+      if (!info?.isFile() || info.size > USER_THEME_MAX_BYTES)
+        continue
+      themes.push({
+        id: basename(name, '.css'),
+        name,
+      })
+    }
+    return themes
+  })
+
+  // 读取单个用户主题:id 白名单 + 目录越界校验 + 大小上限
+  ipcMain.handle('sigma:read-user-theme', async (_event, id: string) => {
+    if (!USER_THEME_ID_RE.test(id))
+      throw new Error(`非法主题 id: ${id}`)
+    const target = resolve(USER_THEME_DIR, `${id}.css`)
+    const rel = relative(USER_THEME_DIR, target)
+    if (rel.startsWith('..') || isAbsolute(rel))
+      throw new Error(`主题路径越界: ${id}`)
+    const info = await stat(target).catch(() => null)
+    if (!info?.isFile())
+      throw new Error(`主题文件不存在: ${id}.css`)
+    if (info.size > USER_THEME_MAX_BYTES)
+      throw new Error(`主题文件超过 ${Math.round(USER_THEME_MAX_BYTES / 1024)} KB 上限`)
+    return { id, name: `${id}.css`, css: await readFile(target, 'utf8') }
   })
 
   // 一键打开当前目录的终端;优先系统终端,失败则退回资源管理器

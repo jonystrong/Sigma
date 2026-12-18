@@ -1,0 +1,108 @@
+/* Sigma 样式主题 · 冬 · 霜雪(winter)
+   契约见 .claude/skills/sigma-theme/SKILL.md;
+   主对话区(.chat-col)受保护,本文件不写它的选择器。 */
+
+/* ===== 暗色:霜夜 ===== */
+:root {
+  --bg: #121923;
+  --panel: #1a2530;
+  --border: #2d4157;
+  --text: #e3edf7;
+  --dim: #8ca0b5;
+  --accent: #7ab8ff;
+  --danger: #e05d6b;
+  --warn: #d9a441;
+  --ok: #5ec9a0;
+  --accent-soft: rgb(122 184 255 / 10%);
+  --accent-strong: rgb(122 184 255 / 16%);
+  --on-accent: #0c2540;
+  --danger-soft: rgb(224 93 107 / 10%);
+  --danger-border: #5a2c33;
+  --ok-border: #2f4a40;
+  --on-danger: #ffffff;
+  --overlay: rgb(18 25 35 / 60%);
+  --shadow-color: rgb(0 0 0 / 50%);
+  --md-code-bg: #16212d;
+  --hl-keyword: #8fb8ff;
+  --hl-string: #8fd6c0;
+  --hl-number: #e8bd7a;
+  --hl-comment: #75899e;
+  --hl-title: #9ad0ff;
+  --hl-built: #dcc18e;
+  --hl-attr: #86c9e8;
+}
+
+/* ===== 亮色:雪昼 ===== */
+html.light {
+  --bg: #f2f7fc;
+  --panel: #ffffff;
+  --border: #d3e2f0;
+  --text: #1c2c3d;
+  --dim: #64809a;
+  --accent: #2f7cd6;
+  --danger: #c84856;
+  --warn: #a3781a;
+  --ok: #23856a;
+  --accent-soft: rgb(47 124 214 / 10%);
+  --accent-strong: rgb(47 124 214 / 16%);
+  --on-accent: #eef6ff;
+  --danger-soft: rgb(200 72 86 / 8%);
+  --danger-border: #e9c3c9;
+  --ok-border: #c2ddd2;
+  --on-danger: #ffffff;
+  --overlay: rgb(28 44 61 / 30%);
+  --shadow-color: rgb(28 44 61 / 12%);
+  --md-code-bg: #ecf3f9;
+  --hl-keyword: #2c6fd1;
+  --hl-string: #1f8568;
+  --hl-number: #b76b01;
+  --hl-comment: #9aabb9;
+  --hl-title: #3477c4;
+  --hl-built: #94690f;
+  --hl-attr: #238bb8;
+}
+
+/* ===== 主题元素:落雪与冰棱 ===== */
+
+/* 应用底色:右下冰蓝极光微光 */
+.app {
+  background:
+    radial-gradient(50% 36% at 100% 100%, rgb(122 184 255 / 8%), transparent 70%),
+    radial-gradient(45% 30% at 0% 0%, rgb(168 216 255 / 6%), transparent 70%),
+    var(--bg);
+}
+
+/* 标题栏底部:冰蓝 → 霜白 发丝线 */
+.titlebar {
+  position: relative;
+  border-bottom-color: transparent;
+}
+
+.titlebar::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  background: linear-gradient(90deg, #7ab8ff, #a8d8ff 55%, #e6f2ff);
+  opacity: 0.8;
+}
+
+/* 会话侧栏:细雪 */
+.sidebar {
+  background-image: radial-gradient(circle at 10px 12px, rgb(255 255 255 / 16%) 2px, transparent 2.5px);
+  background-size: 88px 80px;
+}
+
+/* 工具栏:檐下冰棱(顶部冷光渐变) */
+.tool-sidebar {
+  background:
+    linear-gradient(180deg, rgb(168 216 255 / 8%), transparent 18%),
+    var(--panel);
+}
+
+/* 工具栏标签行:冰蓝发丝线 */
+.tabbar {
+  box-shadow: inset 0 -1px 0 rgb(122 184 255 / 20%);
+}

@@ -23,7 +23,8 @@ onMounted(() => {
     </Transition>
     <div class="main-row">
       <Sidebar v-if="state.sidebarVisible && !state.toolbarFullscreen" />
-      <div v-show="!state.toolbarFullscreen" class="chat-col">
+      <!-- theme-locked:主对话区样式锁定,样式主题文件无法影响此处(style.css 重新钉住调色板) -->
+      <div v-show="!state.toolbarFullscreen" class="chat-col theme-locked">
         <ChatHeader />
         <!-- 滚动容器撑满对话列:滚动条贴列右缘,内容限宽下沉到 ChatLog 内部 -->
         <div class="chat-body">
