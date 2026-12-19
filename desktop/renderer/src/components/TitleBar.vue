@@ -279,10 +279,10 @@ onUnmounted(() => {
 
 /* 应用图标:缩小并裁成圆形,细描边与深色底拉开层次 */
 .app-icon {
-  width: 16px;
-  height: 16px;
+  width: 20px;
+  height: 20px;
   flex-shrink: 0;
-  border-radius: 50%;
+  border-radius: 4px;
   border: 1px solid var(--border);
 }
 
